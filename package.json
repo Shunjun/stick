@@ -1,0 +1,24 @@
+{
+  "name": "stick",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "typecheck": "npm run check",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "svelte": "^5"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "@sveltejs/vite-plugin-svelte": "^5",
+    "vite": "^6",
+    "typescript": "~5.8.0",
+    "svelte-check": "^4"
+  }
+}
