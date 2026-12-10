@@ -3,16 +3,24 @@ fn main() {
     let mut build = cc::Build::new();
     match os.as_str() {
         "windows" => {
-            build.file("native/windows.c").compile("stick_clip");
-            println!("cargo:rustc-link-lib=user32");
+            build
+                .file("native/windows.c")
+                .file("native/panel_windows.c")
+                .compile("stick_clip");
+            for lib in ["user32", "gdi32", "imm32"] {
+                println!("cargo:rustc-link-lib={lib}");
+            }
         }
         "macos" => {
             build
                 .file("native/macos.m")
+                .file("native/panel_macos.m")
                 .flag("-fobjc-arc")
                 .flag("-fblocks")
                 .compile("stick_clip");
-            println!("cargo:rustc-link-lib=framework=AppKit");
+            for framework in ["AppKit", "Carbon", "ApplicationServices"] {
+                println!("cargo:rustc-link-lib=framework={framework}");
+            }
         }
         "linux" => {
             let gtk = pkg_config::Config::new()

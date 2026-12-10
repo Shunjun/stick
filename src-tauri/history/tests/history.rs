@@ -83,3 +83,24 @@ fn reopening_preserves_remote_ids_and_bounded_known_members() {
     }
     std::fs::remove_file(file).unwrap();
 }
+
+#[test]
+fn panel_reads_bounded_previews_and_pastes_original_without_history_writes() {
+    let mut db = History::open(":memory:").unwrap();
+    let prefix = "😀".repeat(96);
+    let original = format!("{prefix}检索_%");
+    let id = db.append(&original, "A", None).unwrap().unwrap().id;
+    for _ in 0..23 {
+        db.append("newer", "B", None).unwrap();
+    }
+    let recent = db.previews("").unwrap();
+    assert_eq!(recent.len(), 20);
+    assert!(recent.windows(2).all(|w| w[0].0 > w[1].0));
+    for _ in 0..3 {
+        assert_eq!(db.previews("检索_%").unwrap(), vec![(id, prefix.clone())]);
+        assert_eq!(db.get(id).unwrap(), original);
+    }
+    assert_eq!(db.list("", None, 100).unwrap().len(), 24);
+    db.delete(id).unwrap();
+    assert!(db.get(id).is_err());
+}

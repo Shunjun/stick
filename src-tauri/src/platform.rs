@@ -82,3 +82,5 @@ pub async fn write(app: &AppHandle, text: String) -> Result<()> {
 }
 #[cfg(mobile)]
 pub(crate) mod mobile;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) mod panel;

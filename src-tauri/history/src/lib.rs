@@ -140,6 +140,25 @@ impl History {
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+    /// Limit both the row count and the UTF-8 text materialized by quick paste.
+    pub fn previews(&self, query: &str) -> Result<Vec<(i64, String)>> {
+        let sql = if query.is_empty() {
+            "SELECT id,substr(text,1,96) FROM history ORDER BY id DESC LIMIT 20"
+        } else {
+            "SELECT id,substr(text,1,96) FROM history WHERE instr(lower(text),lower(?1))>0 ORDER BY id DESC LIMIT 20"
+        };
+        let mut stmt = self.0.prepare_cached(sql)?;
+        let mut rows = if query.is_empty() {
+            stmt.query([])?
+        } else {
+            stmt.query([query])?
+        };
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            result.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(result)
+    }
     pub fn get(&self, id: i64) -> Result<String> {
         Ok(self
             .0
