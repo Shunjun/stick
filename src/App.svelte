@@ -13,6 +13,19 @@
   type Entry = { id: number; text: string; source: string; createdAt: number };
   type Delivery = { id: number; confirmed: number; total: number };
 
+  type Preview = Omit<Entry, "text"> & { preview: string };
+  const previewLimit = 400;
+  function preview({ text, ...meta }: Entry): Preview {
+    // Keep surrogate pairs intact at the preview boundary.
+    const end = /[\uD800-\uDBFF]/.test(text.charAt(previewLimit - 1))
+      ? previewLimit - 1
+      : previewLimit;
+    return {
+      ...meta,
+      preview: text.length > previewLimit ? text.slice(0, end) + "…" : text,
+    };
+  }
+
   const pageSize = 30;
   const historyLimit = 1000;
   const dateFormat = new Intl.DateTimeFormat("zh-CN", {
@@ -22,7 +35,7 @@
     minute: "2-digit",
   });
   let deviceState = $state<State | null>(null);
-  let rows = $state<Entry[]>([]);
+  let rows = $state<Preview[]>([]);
   let deliveries = $state<Record<number, Delivery>>({});
   let input = $state(""),
     query = "",
@@ -43,12 +56,13 @@
   let alive = false,
     generation = 0;
   let timer: ReturnType<typeof setTimeout>;
-  let changed = new Map<number, Entry | null>();
+  let changed = new Set<number>();
+  let prunedThrough = 0;
   let online = $derived(
     deviceState?.peers.filter((peer) => peer.online).length ?? 0,
   );
 
-  function combine(entries: Entry[]) {
+  function combine(entries: Preview[]) {
     return [...new Map(entries.map((e) => [e.id, e])).values()]
       .sort((a, b) => b.id - a.id)
       .slice(0, historyLimit);
@@ -61,10 +75,11 @@
     return !query || fold(e.text).includes(fold(query));
   }
   function change(id: number, entry: Entry | null) {
-    if (loading) changed.set(id, entry);
+    if (id <= prunedThrough) return;
+    if (loading) changed.add(id);
     rows = combine([
       ...rows.filter((e) => e.id !== id),
-      ...(entry && matches(entry) ? [entry] : []),
+      ...(entry && matches(entry) ? [preview(entry)] : []),
     ]);
   }
   async function page(reset: boolean) {
@@ -75,7 +90,7 @@
       rows = [];
       more = false;
     }
-    changed = new Map();
+    changed = new Set();
     loading = true;
     try {
       const entries = await invoke<Entry[]>("list_history", {
@@ -84,9 +99,18 @@
         limit: pageSize,
       });
       if (!alive || version !== generation) return;
-      rows = combine([...rows, ...entries.filter((e) => !changed.has(e.id))]);
+      rows = combine([
+        ...rows,
+        ...entries
+          .filter((e) => e.id > prunedThrough && !changed.has(e.id))
+          .map(preview),
+      ]);
       before = entries.at(-1)?.id ?? null;
-      more = entries.length === pageSize && rows.length < historyLimit;
+      more =
+        entries.length === pageSize &&
+        before !== null &&
+        before > prunedThrough + 1 &&
+        rows.length < historyLimit;
     } catch (e) {
       if (alive && version === generation) error = "读取历史失败：" + String(e);
     } finally {
@@ -120,9 +144,23 @@
           deviceState = s;
         });
         if (!alive) return;
+        await subscribe<string>("stick-error", (message) => {
+          error = message;
+        });
+        if (!alive) return;
+        await subscribe<number>("stick-pruned", (id) => {
+          prunedThrough = Math.max(id, prunedThrough);
+          rows = rows.filter((row) => row.id > prunedThrough);
+          for (const key of Object.keys(deliveries)) {
+            if (Number(key) <= prunedThrough) delete deliveries[Number(key)];
+          }
+          if (before !== null && before <= prunedThrough + 1) more = false;
+        });
+        if (!alive) return;
         await subscribe<Entry>("stick-entry", (e) => change(e.id, e));
         if (!alive) return;
         await subscribe<Delivery>("stick-delivery", (d) => {
+          if (d.id <= prunedThrough) return;
           deliveries[d.id] = d;
           const ids = Object.keys(deliveries);
           if (ids.length > historyLimit) delete deliveries[Number(ids[0])];
@@ -262,7 +300,7 @@
                   {dateFormat.format(e.createdAt)}
                 </time>
               </div>
-              <pre>{e.text}</pre>
+              <pre>{e.preview}</pre>
               <div class="foot">
                 <small>
                   {deliveries[e.id] ? deliveryLabel(deliveries[e.id]) : ""}
@@ -335,7 +373,7 @@
           >
             创建邀请
           </button><button
-            disabled={!deviceState}
+            disabled={!deviceState || deviceState.groupId !== null}
             onclick={() => openModal("join")}
           >
             使用邀请加入
@@ -398,7 +436,7 @@
       ></textarea>
     </label><button
       class="primary"
-      disabled={busy || !invite.trim()}
+      disabled={busy || !invite.trim() || deviceState?.groupId !== null}
       onclick={() =>
         action(async () => {
           await invoke("join_group", { invite: invite.trim() });
