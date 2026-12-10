@@ -1,4 +1,7 @@
 #![doc = include_str!("../README.md")]
+#[cfg(target_os = "ios")]
+mod bonjour;
+#[cfg(not(target_os = "ios"))]
 mod discovery;
 mod wire;
 use anyhow::{anyhow, bail, ensure, Result};
@@ -148,7 +151,10 @@ struct Inner {
     events: mpsc::Sender<Event>,
     stop: CancellationToken,
     slots: Arc<Semaphore>,
+    #[cfg(not(target_os = "ios"))]
     discovery: Option<mdns_sd::ServiceDaemon>,
+    #[cfg(target_os = "ios")]
+    discovery: bool,
     change: tokio::sync::watch::Sender<u64>,
 }
 #[derive(Clone)]
@@ -196,6 +202,9 @@ impl Node {
             stop: CancellationToken::new(),
             slots: Arc::new(Semaphore::new(16)),
             events,
+            #[cfg(target_os = "ios")]
+            discovery: discover,
+            #[cfg(not(target_os = "ios"))]
             discovery: if discover {
                 Some(mdns_sd::ServiceDaemon::new()?)
             } else {
@@ -261,6 +270,7 @@ impl Node {
     }
     pub fn shutdown(&self) {
         self.0.stop.cancel();
+        #[cfg(not(target_os = "ios"))]
         if let Some(d) = &self.0.discovery {
             let _ = d.shutdown();
         }
@@ -424,6 +434,7 @@ impl Node {
         name: String,
         client: bool,
     ) -> Result<()> {
+        configure_session_socket(&s)?;
         let peer = Peer {
             id: B64.encode(&remote),
             name,
@@ -536,3 +547,35 @@ impl Node {
 
 #[cfg(test)]
 mod tests;
+
+impl Node {
+    async fn reconnect(&self, id: String, addrs: Vec<SocketAddr>) {
+        let mut changed = self.0.change.subscribe();
+        let mut delay = 1;
+        loop {
+            changed.borrow_and_update();
+            if self.0.state.lock().links.contains_key(&id) {
+                delay = 1;
+                if changed.changed().await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            for addr in &addrs {
+                if let Ok(Ok(())) = timeout(DEADLINE, self.connect(*addr, &id)).await {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            delay = (delay * 2).min(60);
+        }
+    }
+}
+
+fn configure_session_socket(stream: &TcpStream) -> std::io::Result<()> {
+    let options = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&options)
+}

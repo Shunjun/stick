@@ -97,25 +97,4 @@ impl Node {
         });
         Ok(())
     }
-    async fn reconnect(&self, id: String, addrs: Vec<SocketAddr>) {
-        let mut changed = self.0.change.subscribe();
-        let mut delay = 1;
-        loop {
-            changed.borrow_and_update();
-            if self.0.state.lock().links.contains_key(&id) {
-                delay = 1;
-                if changed.changed().await.is_err() {
-                    break;
-                }
-                continue;
-            }
-            for addr in &addrs {
-                if let Ok(Ok(())) = timeout(DEADLINE, self.connect(*addr, &id)).await {
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(delay)).await;
-            delay = (delay * 2).min(60);
-        }
-    }
 }

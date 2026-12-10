@@ -233,3 +233,67 @@ async fn repeated_ciphertext_is_rejected_before_second_delivery() {
         .is_err());
     a.shutdown();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn both_ends_enable_kernel_keepalive_with_bounded_probe_times() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let (client, server) = tokio::join!(
+        TcpStream::connect(listener.local_addr().unwrap()),
+        listener.accept()
+    );
+    for stream in [client.unwrap(), server.unwrap().0] {
+        configure_session_socket(&stream).unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(
+            socket.tcp_keepalive_time().unwrap(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            socket.tcp_keepalive_interval().unwrap(),
+            Duration::from_secs(10)
+        );
+        assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
+    }
+}
+
+#[tokio::test]
+async fn kernel_disconnect_releases_old_generation_for_same_device() {
+    let dir = TempDir::new().unwrap();
+    let (a, _ar) = node(&dir, "a").await;
+    let (b, _br) = node(&dir, "b").await;
+    b.join_group(&invite(&a).await).await.unwrap();
+    until_count(&a, 1).await;
+    let keys = b.0.state.lock().identity.clone();
+    b.shutdown();
+    until_count(&a, 0).await;
+
+    let mut stream = TcpStream::connect(local(&a)).await.unwrap();
+    stream.write_u8(0).await.unwrap();
+    let (cipher, _) = wire::handshake(&mut stream, true, 0, &keys.private, &keys.group.unwrap())
+        .await
+        .unwrap();
+    wire::send(&mut stream, &cipher, b"b").await.unwrap();
+    wire::recv(&mut stream, &cipher, 128).await.unwrap();
+    until_count(&a, 1).await;
+    // An abortive close makes the kernel report a connection failure immediately.
+    socket2::SockRef::from(&stream)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(stream);
+    until_count(&a, 0).await;
+
+    let (b, mut br) = node(&dir, "b").await;
+    b.connect(local(&a), &id(&a)).await.unwrap();
+    until_count(&a, 1).await;
+    assert_eq!(
+        a.send_text("after-reset".into(), "new".into()).unwrap(),
+        vec![id(&b)]
+    );
+    assert!(
+        matches!(timeout(DEADLINE,next_data(&mut br)).await.unwrap(),Event::Received {event_id,..} if event_id=="after-reset")
+    );
+    b.shutdown();
+    a.shutdown();
+}
