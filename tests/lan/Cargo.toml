@@ -1,0 +1,11 @@
+[package]
+name = "stick-lan-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+stick-history = { path = "../../src-tauri/history" }
+stick-net = { path = "../../crates/stick-net" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
