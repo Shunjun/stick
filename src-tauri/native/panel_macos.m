@@ -138,8 +138,8 @@ static void stickRow(void *context, int64_t item, const char *bytes, size_t leng
     if (!AXIsProcessTrusted() || IsSecureEventInputEnabled()) { focus.blocked = YES; return focus; }
     pid_t pid = _target.processIdentifier;
     AXError systemStatus, appStatus, status;
-    id sysInput = readAX(_axSystem, kAXFocusedUIElementAttribute, &systemStatus);
-    id appInput = readAX(_axApp, kAXFocusedUIElementAttribute, &appStatus);
+    __attribute__((objc_precise_lifetime)) id sysInput = readAX(_axSystem, kAXFocusedUIElementAttribute, &systemStatus);
+    __attribute__((objc_precise_lifetime)) id appInput = readAX(_axApp, kAXFocusedUIElementAttribute, &appStatus);
     // The window server may still report our field editor immediately after
     // orderOut:. Only the original system focus confirms search restoration.
     if (_searched) {
@@ -153,8 +153,8 @@ static void stickRow(void *context, int64_t item, const char *bytes, size_t leng
     bool conflict = false;
     focus.input = (__bridge id)stickFocusSource((__bridge void *)sysInput, (__bridge void *)appInput,
                                                 sameAX, &conflict);
-    id elementWindow = ownedAX(stickAttribute(focus.input, kAXWindowAttribute), pid, focus);
-    id appWindow = ownedAX(stickAttribute(_axApp, kAXFocusedWindowAttribute), pid, focus);
+    __attribute__((objc_precise_lifetime)) id elementWindow = ownedAX(stickAttribute(focus.input, kAXWindowAttribute), pid, focus);
+    __attribute__((objc_precise_lifetime)) id appWindow = ownedAX(stickAttribute(_axApp, kAXFocusedWindowAttribute), pid, focus);
     focus.window = (__bridge id)stickFocusSource((__bridge void *)elementWindow, (__bridge void *)appWindow,
                                                  sameAX, &conflict);
     focus.foreign |= conflict;
