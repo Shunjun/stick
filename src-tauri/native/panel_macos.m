@@ -2,6 +2,43 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import "panel.h"
+#import "panel_macos_focus.h"
+
+@interface StickAXFocus : NSObject
+@property (strong) id input, window;
+@property BOOL foreign, blocked, windowOnly;
+- (StickFocus)evidence;
+@end
+@implementation StickAXFocus
+- (StickFocus)evidence {
+    return (StickFocus){ (__bridge const void *)self.input, (__bridge const void *)self.window,
+                         self.foreign, self.blocked, self.windowOnly };
+}
+@end
+
+static bool sameAX(const void *a, const void *b) { return CFEqual(a, b); }
+
+static BOOL missingAttribute(AXError status) {
+    return status == kAXErrorAttributeUnsupported || status == kAXErrorNoValue;
+}
+
+static id readAX(id element, CFStringRef name, AXError *status) {
+    CFTypeRef value = NULL;
+    *status = element ? AXUIElementCopyAttributeValue((__bridge AXUIElementRef)element, name, &value)
+                      : kAXErrorInvalidUIElement;
+    return CFBridgingRelease(value);
+}
+
+// Never use an AX object from a different process as evidence for this editor.
+static id ownedAX(id element, pid_t owner, StickAXFocus *focus) {
+    if (!element || CFGetTypeID((__bridge CFTypeRef)element) != AXUIElementGetTypeID()) return nil;
+    pid_t pid = 0;
+    if (AXUIElementGetPid((__bridge AXUIElementRef)element, &pid) != kAXErrorSuccess) return nil;
+    if (pid == owner) return element;
+    focus.foreign = YES;
+    return nil;
+}
+
 
 @interface StickShelfWindow : NSPanel
 @property BOOL allowsSearchFocus;
@@ -24,7 +61,10 @@
     NSInteger _selection;
     NSString *_loadedQuery;
     NSRunningApplication *_target;
-    id _axApp, _axWindow, _axInput;
+    id _axApp, _axSystem;
+    StickAXFocus *_origin;
+    BOOL _searched;
+    NSUInteger _generation;
     EventHandlerRef _handler;
     EventHotKeyRef _keys[5];
     UInt32 _firstKey;
@@ -88,25 +128,61 @@ static void stickRow(void *context, int64_t item, const char *bytes, size_t leng
     [content addSubview:_scroll];
 }
 
-- (BOOL)validTarget {
-    if (!_target || _target.terminated ||
-        NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != _target.processIdentifier)
-        return NO;
-    return [_axWindow isEqual:stickAttribute(_axApp, kAXFocusedWindowAttribute)] &&
-           [_axInput isEqual:stickAttribute(_axApp, kAXFocusedUIElementAttribute)];
+- (BOOL)sameApplication {
+    return _target && !_target.terminated &&
+        NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == _target.processIdentifier;
 }
 
-- (BOOL)sourceHasKeyboardFocus {
-    if (![self validTarget]) return NO;
-    id system = CFBridgingRelease(AXUIElementCreateSystemWide());
-    return [_axInput isEqual:stickAttribute(system, kAXFocusedUIElementAttribute)];
+- (StickAXFocus *)readFocus {
+    StickAXFocus *focus = [StickAXFocus new];
+    if (!AXIsProcessTrusted() || IsSecureEventInputEnabled()) { focus.blocked = YES; return focus; }
+    pid_t pid = _target.processIdentifier;
+    AXError systemStatus, appStatus, status;
+    id sysInput = readAX(_axSystem, kAXFocusedUIElementAttribute, &systemStatus);
+    id appInput = readAX(_axApp, kAXFocusedUIElementAttribute, &appStatus);
+    // The window server may still report our field editor immediately after
+    // orderOut:. Only the original system focus confirms search restoration.
+    if (_searched) {
+        pid_t systemPID = 0;
+        if (!sysInput || CFGetTypeID((__bridge CFTypeRef)sysInput) != AXUIElementGetTypeID() ||
+            AXUIElementGetPid((__bridge AXUIElementRef)sysInput, &systemPID) != kAXErrorSuccess ||
+            systemPID == NSRunningApplication.currentApplication.processIdentifier) return focus;
+    }
+    sysInput = ownedAX(sysInput, pid, focus);
+    appInput = ownedAX(appInput, pid, focus);
+    bool conflict = false;
+    focus.input = (__bridge id)stickFocusSource((__bridge void *)sysInput, (__bridge void *)appInput,
+                                                sameAX, &conflict);
+    id elementWindow = ownedAX(stickAttribute(focus.input, kAXWindowAttribute), pid, focus);
+    id appWindow = ownedAX(stickAttribute(_axApp, kAXFocusedWindowAttribute), pid, focus);
+    focus.window = (__bridge id)stickFocusSource((__bridge void *)elementWindow, (__bridge void *)appWindow,
+                                                 sameAX, &conflict);
+    focus.foreign |= conflict;
+    focus.windowOnly = !_searched && missingAttribute(systemStatus) && missingAttribute(appStatus);
+    if (focus.input && (sameAX((__bridge void *)focus.input, (__bridge void *)_axApp) ||
+        (focus.window && sameAX((__bridge void *)focus.input, (__bridge void *)focus.window)))) {
+        focus.input = nil;
+        focus.windowOnly = !_searched;
+    }
+    if (focus.input) {
+        NSString *subrole = readAX(focus.input, kAXSubroleAttribute, &status);
+        if ([subrole isEqualToString:@"AXSecureTextField"]) focus.blocked = YES;
+        if (status != kAXErrorSuccess && !missingAttribute(status)) focus.input = nil;
+    }
+    return focus;
+}
+
+- (StickFocusDecision)decision {
+    if (![self sameApplication]) return StickChanged;
+    __attribute__((objc_precise_lifetime)) StickAXFocus *now = [self readFocus];
+    return stickFocusDecision(_origin.evidence, now.evidence, sameAX);
 }
 
 - (NSScreen *)targetScreen {
     CGPoint point;
     CGSize size;
-    id position = stickAttribute(_axWindow, kAXPositionAttribute);
-    id extent = stickAttribute(_axWindow, kAXSizeAttribute);
+    id position = stickAttribute(_origin.window, kAXPositionAttribute);
+    id extent = stickAttribute(_origin.window, kAXSizeAttribute);
     NSArray<NSScreen *> *screens = NSScreen.screens;
     NSScreen *best = screens.firstObject;
     if (position && extent &&
@@ -144,7 +220,10 @@ static void stickRow(void *context, int64_t item, const char *bytes, size_t leng
     _panel.allowsSearchFocus = NO;
     [_panel orderOut:nil];
     _target = nil;
-    _axApp = _axInput = _axWindow = nil;
+    _axApp = _axSystem = nil;
+    _origin = nil;
+    _searched = NO;
+    ++_generation;
     _loadedQuery = nil;
     _search.stringValue = @"";
     _scroll.documentView = nil;
@@ -205,25 +284,53 @@ static void stickRow(void *context, int64_t item, const char *bytes, size_t leng
 
 - (void)clickCard:(NSButton *)sender {
     if ([(NSTextView *)_search.currentEditor hasMarkedText]) return;
-    if (![self validTarget]) { [self dismiss]; return; }
+    if (![self sameApplication]) { [self dismiss]; return; }
     [self selectIndex:sender.tag];
     if (NSApp.currentEvent.clickCount == 2) [self paste];
 }
 
 - (void)paste {
     if ([(NSTextView *)_search.currentEditor hasMarkedText]) return;
-    if (![self validTarget]) { [self dismiss]; return; }
+    if (![self sameApplication]) { [self dismiss]; return; }
     if (_panel.allowsSearchFocus && ![_loadedQuery isEqualToString:_search.stringValue] && ![self reload]) return;
     if (!_ids.count) { NSBeep(); return; }
     int64_t item = _ids[_selection].longLongValue;
-    pid_t pid = _target.processIdentifier;
+    [self unregisterKeys];
+    [_watch invalidate];
     _panel.allowsSearchFocus = NO;
     [_panel orderOut:nil];
-    if (![self validTarget]) { [self dismiss]; return; }
-    if (!AXIsProcessTrusted() || !CGPreflightPostEventAccess()) {
-        [self fail:@"请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Stick 控制电脑，然后重试。"];
+    [self finishPaste:item deadline:NSProcessInfo.processInfo.systemUptime + (_searched ? 1.25 : 0)];
+}
+
+- (void)offerCopy:(int64_t)item {
+    if (![self sameApplication]) { [self dismiss]; return; }
+    BOOL denied = !AXIsProcessTrusted() || !CGPreflightPostEventAccess();
+    [self dismiss];
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"未能确认安全的粘贴位置";
+    alert.informativeText = denied ?
+        @"可先复制所选记录并手动粘贴。要使用自动粘贴，请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Stick。" :
+        @"可将所选记录复制到本机，然后在需要的位置按 ⌘V。";
+    [alert addButtonWithTitle:@"取消"];
+    [alert addButtonWithTitle:@"复制所选记录"];
+    [alert.window setLevel:NSFloatingWindowLevel];
+    if ([alert runModal] == NSAlertSecondButtonReturn && !stick_panel_copy(item))
+        [self fail:@"复制失败，请重新选择记录再试。"];
+}
+
+- (void)finishPaste:(int64_t)item deadline:(NSTimeInterval)deadline {
+    if (![self sameApplication]) { [self dismiss]; return; }
+    StickFocusDecision state = [self decision];
+    if (_searched && NSProcessInfo.processInfo.systemUptime < deadline &&
+        state == StickUnknown && _origin.input) {
+        NSUInteger generation = _generation;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (generation == self->_generation) [self finishPaste:item deadline:deadline];
+        });
         return;
     }
+    if (state != StickVerified || !CGPreflightPostEventAccess()) { [self offerCopy:item]; return; }
+    pid_t pid = _target.processIdentifier;
     CGEventRef down = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, true);
     CGEventRef up = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, false);
     if (!down || !up) {
@@ -234,21 +341,27 @@ static void stickRow(void *context, int64_t item, const char *bytes, size_t leng
     }
     CGEventSetFlags(down, kCGEventFlagMaskCommand);
     CGEventSetFlags(up, kCGEventFlagMaskCommand);
-    BOOL valid = [self sourceHasKeyboardFocus];
+    BOOL valid = [self sameApplication] && !IsSecureEventInputEnabled();
     BOOL copied = valid && stick_panel_copy(item);
-    if (copied && [self sourceHasKeyboardFocus]) {
+    BOOL delivered = NO;
+    if (copied && [self decision] == StickVerified && [self sameApplication] &&
+        AXIsProcessTrusted() && CGPreflightPostEventAccess() && !IsSecureEventInputEnabled()) {
         CGEventPostToPid(pid, down);
         CGEventPostToPid(pid, up);
+        delivered = YES;
     }
     CFRelease(down);
     CFRelease(up);
     if (valid && !copied) [self fail:@"无法将这条记录写入剪贴板，请重新选择记录再试。"];
+    else if (copied && !delivered && [self sameApplication])
+        [self fail:@"输入位置已变化或暂时无法确认。所选记录已复制，请点选目标后按 ⌘V。"];
     else [self dismiss];
 }
 
 - (void)startSearch:(id)sender {
-    if (![self validTarget]) { [self dismiss]; return; }
+    if (![self sameApplication]) { [self dismiss]; return; }
     [self unregisterKeys];
+    _searched = YES;
     _panel.allowsSearchFocus = YES;
     _searchButton.hidden = YES;
     _search.hidden = NO;
@@ -288,7 +401,7 @@ static void stickRow(void *context, int64_t item, const char *bytes, size_t leng
 - (BOOL)handleKey:(UInt32)identifier {
     UInt32 offset = identifier - _firstKey;
     if (!_panel.visible || _panel.allowsSearchFocus || offset >= 5) return NO;
-    if (![self validTarget]) { [self dismiss]; return YES; }
+    if (![self sameApplication]) { [self dismiss]; return YES; }
     switch (offset) {
         case 0: [self selectIndex:_selection - 1]; break;
         case 1: [self selectIndex:_selection + 1]; break;
@@ -300,18 +413,16 @@ static void stickRow(void *context, int64_t item, const char *bytes, size_t leng
 }
 
 - (BOOL)toggle {
-    if (_panel.visible) { [self dismiss]; return YES; }
-    if (!AXIsProcessTrusted())
-        return [self fail:@"请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 Stick，然后返回编辑器重试。"];
+    if (_target) { [self dismiss]; return YES; }
     _target = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (!_target || _target.processIdentifier == NSRunningApplication.currentApplication.processIdentifier)
         return [self fail:@"请先在其他应用中点选需要粘贴的位置，再使用快捷键。"];
     _axApp = CFBridgingRelease(AXUIElementCreateApplication(_target.processIdentifier));
-    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)_axApp, 0.15);
-    _axWindow = stickAttribute(_axApp, kAXFocusedWindowAttribute);
-    _axInput = stickAttribute(_axApp, kAXFocusedUIElementAttribute);
-    if (![self validTarget] || [stickAttribute(_axInput, kAXSubroleAttribute) isEqual:@"AXSecureTextField"])
-        return [self fail:@"无法确认输入位置，请点选支持辅助功能的普通文本输入框后重试。"];
+    _axSystem = CFBridgingRelease(AXUIElementCreateSystemWide());
+    // Set per-application timeout only. Setting it on the system-wide element
+    // changes the AX timeout for every accessibility client call in this process.
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)_axApp, 0.5);
+    _origin = [self readFocus];
     if (!_panel) [self buildWindow];
     NSRect area = [self targetScreen].visibleFrame;
     CGFloat width = MIN(920, MAX(0, NSWidth(area) - 24));
@@ -337,10 +448,10 @@ static void stickRow(void *context, int64_t item, const char *bytes, size_t leng
     }
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(activated:)
         name:NSWorkspaceDidActivateApplicationNotification object:nil];
-    if (![self validTarget]) { [self dismiss]; return YES; }
+    if (![self sameApplication]) { [self dismiss]; return YES; }
     [_panel orderFrontRegardless];
-    _watch = [NSTimer scheduledTimerWithTimeInterval:0.18 repeats:YES block:^(NSTimer *timer) {
-        if (![self validTarget]) [self dismiss];
+    _watch = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+        if (![self sameApplication] || (!self->_searched && !stickCanBrowse([self decision]))) [self dismiss];
     }];
     return YES;
 }
