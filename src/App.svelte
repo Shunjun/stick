@@ -10,8 +10,8 @@
     peers: Peer[];
     platform: string;
   };
-  type Entry = { id: number; text: string; source: string; createdAt: number };
-  type Delivery = { id: number; confirmed: number; total: number };
+  type Entry = { id: number; recency: number; text: string; source: string; createdAt: number };
+  type Delivery = { id: number; recency: number; confirmed: number; total: number };
 
   type Preview = Omit<Entry, "text"> & { preview: string };
   const previewLimit = 400;
@@ -56,15 +56,20 @@
   let alive = false,
     generation = 0;
   let timer: ReturnType<typeof setTimeout>;
-  let changed = new Set<number>();
+  const deletedDuringPage = new Set<number>();
   let prunedThrough = 0;
   let online = $derived(
     deviceState?.peers.filter((peer) => peer.online).length ?? 0,
   );
 
   function combine(entries: Preview[]) {
-    return [...new Map(entries.map((e) => [e.id, e])).values()]
-      .sort((a, b) => b.id - a.id)
+    const latest = new Map<number, Preview>();
+    for (const entry of entries) {
+      const previous = latest.get(entry.id);
+      if (!previous || previous.recency < entry.recency) latest.set(entry.id, entry);
+    }
+    return [...latest.values()]
+      .sort((a, b) => b.recency - a.recency)
       .slice(0, historyLimit);
   }
   // SQLite lower() folds ASCII characters when matching stored history.
@@ -74,13 +79,24 @@
   function matches(e: Entry) {
     return !query || fold(e.text).includes(fold(query));
   }
-  function change(id: number, entry: Entry | null) {
-    if (id <= prunedThrough) return;
-    if (loading) changed.add(id);
-    rows = combine([
-      ...rows.filter((e) => e.id !== id),
-      ...(entry && matches(entry) ? [preview(entry)] : []),
-    ]);
+  function remove(id: number) {
+    if (loading) deletedDuringPage.add(id);
+    rows = rows.filter((row) => row.id !== id);
+    for (const status of Object.values(deliveries)) {
+      if (status.id === id) delete deliveries[status.recency];
+    }
+  }
+
+  function recordDelivery(d: Delivery) {
+    if (d.recency <= prunedThrough) return;
+    const previous = deliveries[d.recency];
+    if (previous && previous.confirmed >= d.confirmed) return;
+    deliveries[d.recency] = d;
+    const statuses = Object.values(deliveries);
+    if (statuses.length > historyLimit) {
+      const oldest = statuses.reduce((a, b) => a.recency < b.recency ? a : b);
+      delete deliveries[oldest.recency];
+    }
   }
   async function page(reset: boolean) {
     const version = ++generation;
@@ -90,7 +106,7 @@
       rows = [];
       more = false;
     }
-    changed = new Set();
+    deletedDuringPage.clear();
     loading = true;
     try {
       const entries = await invoke<Entry[]>("list_history", {
@@ -102,10 +118,10 @@
       rows = combine([
         ...rows,
         ...entries
-          .filter((e) => e.id > prunedThrough && !changed.has(e.id))
+          .filter((e) => e.recency > prunedThrough && !deletedDuringPage.has(e.id))
           .map(preview),
       ]);
-      before = entries.at(-1)?.id ?? null;
+      before = entries.at(-1)?.recency ?? null;
       more =
         entries.length === pageSize &&
         before !== null &&
@@ -116,7 +132,7 @@
     } finally {
       if (version === generation) {
         loading = false;
-        changed.clear();
+        deletedDuringPage.clear();
       }
     }
   }
@@ -148,23 +164,20 @@
           error = message;
         });
         if (!alive) return;
-        await subscribe<number>("stick-pruned", (id) => {
-          prunedThrough = Math.max(id, prunedThrough);
-          rows = rows.filter((row) => row.id > prunedThrough);
-          for (const key of Object.keys(deliveries)) {
-            if (Number(key) <= prunedThrough) delete deliveries[Number(key)];
+        await subscribe<number>("stick-pruned", (recency) => {
+          prunedThrough = Math.max(recency, prunedThrough);
+          rows = rows.filter((row) => row.recency > prunedThrough);
+          for (const status of Object.values(deliveries)) {
+            if (status.recency <= prunedThrough) delete deliveries[status.recency];
           }
           if (before !== null && before <= prunedThrough + 1) more = false;
         });
         if (!alive) return;
-        await subscribe<Entry>("stick-entry", (e) => change(e.id, e));
-        if (!alive) return;
-        await subscribe<Delivery>("stick-delivery", (d) => {
-          if (d.id <= prunedThrough) return;
-          deliveries[d.id] = d;
-          const ids = Object.keys(deliveries);
-          if (ids.length > historyLimit) delete deliveries[Number(ids[0])];
+        await subscribe<Entry>("stick-entry", (e) => {
+          if (e.recency > prunedThrough && matches(e)) rows = combine([...rows, preview(e)]);
         });
+        if (!alive) return;
+        await subscribe<Delivery>("stick-delivery", recordDelivery);
         if (!alive) return;
         const initial = invoke<State>("get_state").then((s) => {
           if (alive && !stateChanged) deviceState = s;
@@ -303,7 +316,7 @@
               <pre>{e.preview}</pre>
               <div class="foot">
                 <small>
-                  {deliveries[e.id] ? deliveryLabel(deliveries[e.id]) : ""}
+                  {deliveries[e.recency]?.id === e.id ? deliveryLabel(deliveries[e.recency]) : ""}
                 </small><button
                   disabled={busy}
                   onclick={() =>
@@ -319,7 +332,7 @@
                   onclick={() =>
                     action(async () => {
                       await invoke("delete_entry", { id: e.id });
-                      change(e.id, null);
+                      remove(e.id);
                     }, "已删除记录")}
                 >
                   删除
