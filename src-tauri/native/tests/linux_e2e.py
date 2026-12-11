@@ -110,18 +110,32 @@ def test(binary):
         eventually(lambda: len(b.history()) == 1, "Remote transaction missing")
         eventually(lambda: "已全部送达" in a.js("return document.body.innerText"), "Delivery ACK missing")
         assert len(a.history()) == 1 and b.history()[0]["text"] == "smoke"
-        b.invoke("copy_entry", {"id": b.history()[0]["id"]})
-        eventually(lambda: len(a.history()) == 2, "History copy did not send")
-        time.sleep(0.5)
-        assert len(a.history()) == len(b.history()) == 2, "Native write echoed"
+        handler = b.js("""window.confirmations = [];
+            return window.__TAURI_INTERNALS__.transformCallback(({payload}) => {
+                if (payload.total === 1 && payload.confirmed === 1) window.confirmations.push(payload);
+            });""")
+        b.invoke("plugin:event|listen", {"event": "stick-delivery", "target": {"kind": "Any"}, "handler": handler})
+        first_a, first_b = a.history()[0], b.history()[0]
+        a.invoke("send_text", {"text": "other"})
+        eventually(lambda: len(b.history()) == 2, "Second text missing")
+        b.invoke("copy_entry", {"id": first_b["id"]})
+        eventually(lambda: a.history()[0]["id"] == first_a["id"], "History copy did not send")
+        second_a, second_b = a.history()[0], b.history()[0]
+        assert second_a["recency"] == first_a["recency"] + 2
+        assert second_b["recency"] == first_b["recency"] + 2
         b.invoke("import_clipboard")
-        eventually(lambda: len(a.history()) == 3, "Explicit clipboard import did not send")
-        assert len(b.history()) == 3
-        newest = a.history()[0]["id"]
-        previous = a.invoke("list_history", {"query": "smok", "before": newest, "limit": 1})
-        assert len(previous) == 1 and previous[0]["id"] < newest
-        a.invoke("delete_entry", {"id": newest})
-        assert len(a.history()) == 2
+        eventually(lambda: a.history()[0]["recency"] > second_a["recency"], "Clipboard import did not send")
+        time.sleep(0.5)
+        for client, first, second in [(a, first_a, second_a), (b, first_b, second_b)]:
+            newest, other = client.history()
+            assert newest["id"] == first["id"] and newest["recency"] == second["recency"] + 1
+            previous = client.invoke("list_history", {"query": "", "before": newest["recency"], "limit": 1})
+            assert previous == [other]
+        eventually(lambda: b.js("return window.confirmations.length") == 2, "Repeated sends missing ACKs")
+        assert sorted((ack["id"], ack["recency"]) for ack in b.js("return window.confirmations")) == [
+            (first_b["id"], second_b["recency"]), (first_b["id"], second_b["recency"] + 1)]
+        a.invoke("delete_entry", {"id": first_a["id"]})
+        assert [row["text"] for row in a.history()] == ["other"]
         print("PASS: paired Tauri hosts, native clipboard, persisted delivery, acknowledgment, deletion")
 
 

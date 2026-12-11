@@ -24,6 +24,7 @@ struct Session {
 struct Pending {
     key: String,
     id: i64,
+    recency: i64,
     total: usize,
     waiting: HashSet<String>,
 }
@@ -52,6 +53,7 @@ struct Device {
 #[derive(Serialize, Clone)]
 struct Delivery {
     id: i64,
+    recency: i64,
     total: usize,
     confirmed: usize,
 }
@@ -123,7 +125,7 @@ impl Host {
             .db
             .lock()
             .append(&text, &self.name, None)?
-            .expect("local events always insert");
+            .expect("local events always yield an entry");
         emit_entry(app, &row)?;
         let key = uuid::Uuid::new_v4().to_string();
         let peers = match &s.node {
@@ -143,6 +145,7 @@ impl Host {
             s.pending.push_back(Pending {
                 key,
                 id: row.id,
+                recency: row.recency,
                 total,
                 waiting: peers.into_iter().collect(),
             });
@@ -151,6 +154,7 @@ impl Host {
             "stick-delivery",
             Delivery {
                 id: row.id,
+                recency: row.recency,
                 total,
                 confirmed: 0,
             },
@@ -258,6 +262,7 @@ async fn handle_event(app: &AppHandle, host: &Host, event: Event) -> Result<()> 
                         "stick-delivery",
                         Delivery {
                             id: record.id,
+                            recency: record.recency,
                             total: record.total,
                             confirmed: record.total - record.waiting.len(),
                         },
