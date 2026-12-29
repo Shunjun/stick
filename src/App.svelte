@@ -3,14 +3,35 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+  import Icon from "./Icon.svelte";
+  import Preferences from "./Preferences.svelte";
+  import { categories, defaults, type Category, type Preferences as Prefs } from "./preferences";
+  const sections = Object.keys(categories) as Category[];
+  const types = { all: "全部", text: "文本", link: "链接", image: "图片", color: "颜色" };
+  type Filter = keyof typeof types;
+  type Kind = Exclude<Filter, "all">;
+  const filters = Object.keys(types) as Filter[];
   type Peer = { id: string; name: string; online: boolean };
   type State = {
     deviceName: string;
     groupId: string | null;
     peers: Peer[];
     platform: string;
+    captureImages: boolean;
+    settings?: Prefs;
   };
-  type Entry = { id: number; recency: number; text: string; source: string; createdAt: number };
+  type Entry = {
+    id: number;
+    recency: number;
+    text: string;
+    source: string;
+    createdAt: number;
+    kind: Kind;
+    detail: string;
+    thumbnail?: string;
+    remote?: string;
+    icon?: string;
+  };
   type Delivery = { id: number; recency: number; confirmed: number; total: number };
 
   type Preview = Omit<Entry, "text"> & { preview: string };
@@ -22,12 +43,12 @@
       : previewLimit;
     return {
       ...meta,
+      kind: meta.kind ?? "text",
       preview: text.length > previewLimit ? text.slice(0, end) + "…" : text,
     };
   }
 
   const pageSize = 30;
-  const historyLimit = 1000;
   const dateFormat = new Intl.DateTimeFormat("zh-CN", {
     month: "short",
     day: "numeric",
@@ -35,6 +56,7 @@
     minute: "2-digit",
   });
   let deviceState = $state<State | null>(null);
+  let historyLimit = $derived(deviceState?.settings?.limit ?? defaults.limit);
   let rows = $state<Preview[]>([]);
   let deliveries = $state<Record<number, Delivery>>({});
   let input = $state(""),
@@ -49,7 +71,42 @@
   let draft = $state(""),
     invite = $state(""),
     token = $state("");
-  let section = $state<"history" | "devices">("history");
+  let section = $state<Category>("settings");
+  let shelf: HTMLDialogElement;
+  let shelfOpen = $state(false);
+  let native = $derived(["windows", "macos"].includes(deviceState?.platform ?? ""));
+  let latestDelivery = $state<Delivery>();
+  async function openShelf() {
+    shelfOpen = true;
+    kind = "all";
+    input = "";
+    await tick();
+    shelf.showModal();
+    void page(true);
+  }
+  function resetShelf() {
+    shelfOpen = false;
+    clearTimeout(timer);
+    clearTimeout(countTimer);
+    generation++;
+    countVersion++;
+    rows = [];
+    loading = false;
+    input = query = "";
+    deletedDuringPage.clear();
+  }
+  let kind = $state<Filter>("all");
+  let total = $state(0);
+  let selection = $state<number | null>(null);
+  let selected = $derived(rows.find((r) => r.id === selection) ?? rows[0]);
+  let mobile = $derived(["android", "ios"].includes(deviceState?.platform ?? ""));
+  let mod = $derived(deviceState?.platform === "macos" ? "⌘" : "Ctrl");
+  let grid = $state<HTMLUListElement>();
+  let searchBox = $state<HTMLInputElement>();
+  let stamp = $state(Date.now());
+  let noticeTimer: ReturnType<typeof setTimeout>;
+  let countTimer: ReturnType<typeof setTimeout>;
+  let countVersion = 0;
   let dialog: HTMLDialogElement;
   let dialogOpen = $state(false);
   let modal = $state<"send" | "invite" | "join">("send");
@@ -58,9 +115,6 @@
   let timer: ReturnType<typeof setTimeout>;
   const deletedDuringPage = new Set<number>();
   let prunedThrough = 0;
-  let online = $derived(
-    deviceState?.peers.filter((peer) => peer.online).length ?? 0,
-  );
 
   function combine(entries: Preview[]) {
     const latest = new Map<number, Preview>();
@@ -68,22 +122,117 @@
       const previous = latest.get(entry.id);
       if (!previous || previous.recency < entry.recency) latest.set(entry.id, entry);
     }
-    return [...latest.values()]
-      .sort((a, b) => b.recency - a.recency)
-      .slice(0, historyLimit);
+    return [...latest.values()].sort((a, b) => b.recency - a.recency).slice(0, historyLimit);
   }
   // SQLite lower() folds ASCII characters when matching stored history.
   function fold(text: string) {
     return text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
   }
   function matches(e: Entry) {
-    return !query || fold(e.text).includes(fold(query));
+    return (
+      (kind === "all" || (e.kind ?? "text") === kind) &&
+      (!query || fold(e.text).includes(fold(query)))
+    );
+  }
+  function recount() {
+    if (!shelfOpen) return;
+    const version = ++countVersion;
+    clearTimeout(countTimer);
+    countTimer = setTimeout(async () => {
+      try {
+        const count = await invoke<number>("history_count", { query, kind });
+        if (alive && version === countVersion) total = count;
+      } catch {
+        if (alive && version === countVersion) total = rows.length;
+      }
+    }, 50);
+  }
+  function selectType(type: Filter) {
+    clearTimeout(timer);
+    kind = type;
+    if (ready) void page(true);
+  }
+  function age(time: number) {
+    const minutes = Math.floor((stamp - time) / 60000);
+    return minutes < 1
+      ? "刚刚"
+      : minutes < 60
+        ? minutes + " 分钟前"
+        : minutes < 1440
+          ? Math.floor(minutes / 60) + " 小时前"
+          : Math.floor(minutes / 1440) + " 天前";
+  }
+  function copy(e: Preview) {
+    return action(
+      () => invoke("copy_entry", { id: e.id }),
+      e.kind === "image" ? "已复制图片" : "已复制文本",
+    );
+  }
+  function erase(e: Preview) {
+    return action(async () => {
+      await invoke("delete_entry", { id: e.id });
+      remove(e.id);
+    }, "已删除记录");
+  }
+  function keydown(event: KeyboardEvent) {
+    if (dialogOpen || event.isComposing || !shelfOpen) return;
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+      event.preventDefault();
+      searchBox?.focus();
+      searchBox?.select();
+      return;
+    }
+    if (!selected || !grid || busy) return;
+    const searching = event.target === searchBox;
+    if (searching && !["ArrowDown", "ArrowUp"].includes(event.key)) return;
+    if ((event.ctrlKey || event.metaKey) && event.key === "Backspace") {
+      event.preventDefault();
+      if (!event.repeat) void erase(selected);
+      return;
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const columns = getComputedStyle(grid).gridTemplateColumns.split(" ").length;
+    const deltas: Record<string, number> = {
+      ArrowLeft: -1,
+      ArrowRight: 1,
+      ArrowUp: -columns,
+      ArrowDown: columns,
+    };
+    if (event.key in deltas) {
+      event.preventDefault();
+      const index = rows.indexOf(selected);
+      const next = searching
+        ? 0
+        : Math.max(0, Math.min(rows.length - 1, index + deltas[event.key]));
+      selection = rows[next].id;
+      grid.querySelectorAll<HTMLButtonElement>(".select-card")[next]?.focus();
+    } else if (
+      event.key === "Enter" &&
+      (event.target === document.body ||
+        (event.target as Element)?.classList?.contains("select-card"))
+    ) {
+      event.preventDefault();
+      if (!event.repeat) void copy(selected);
+    }
+  }
+  function showSettings() {
+    if (shelf.open) shelf.close();
+    if (dialog.open) close();
+    section = "settings";
   }
   function remove(id: number) {
-    if (loading) deletedDuringPage.add(id);
-    rows = rows.filter((row) => row.id !== id);
+    removeEntries([id]);
+  }
+  function removeEntries(ids: number[]) {
+    const removed = new Set(ids);
+    if (loading) for (const id of removed) deletedDuringPage.add(id);
+    const index = rows.findIndex((r) => r.id === selection);
+    rows = rows.filter((row) => !removed.has(row.id));
+    if (selection !== null && removed.has(selection))
+      selection = rows[Math.min(index, rows.length - 1)]?.id ?? null;
+    recount();
     for (const status of Object.values(deliveries)) {
-      if (status.id === id) delete deliveries[status.recency];
+      if (removed.has(status.id)) delete deliveries[status.recency];
     }
   }
 
@@ -92,9 +241,10 @@
     const previous = deliveries[d.recency];
     if (previous && previous.confirmed >= d.confirmed) return;
     deliveries[d.recency] = d;
+    if (!latestDelivery || latestDelivery.recency <= d.recency) latestDelivery = d;
     const statuses = Object.values(deliveries);
     if (statuses.length > historyLimit) {
-      const oldest = statuses.reduce((a, b) => a.recency < b.recency ? a : b);
+      const oldest = statuses.reduce((a, b) => (a.recency < b.recency ? a : b));
       delete deliveries[oldest.recency];
     }
   }
@@ -102,6 +252,8 @@
     const version = ++generation;
     if (reset) {
       query = input.trim();
+      selection = null;
+      total = 0;
       before = null;
       rows = [];
       more = false;
@@ -113,6 +265,7 @@
         query,
         before,
         limit: pageSize,
+        kind,
       });
       if (!alive || version !== generation) return;
       rows = combine([
@@ -121,6 +274,7 @@
           .filter((e) => e.recency > prunedThrough && !deletedDuringPage.has(e.id))
           .map(preview),
       ]);
+      recount();
       before = entries.at(-1)?.recency ?? null;
       more =
         entries.length === pageSize &&
@@ -144,6 +298,7 @@
   }
   onMount(() => {
     alive = true;
+    const clock = setInterval(() => (stamp = Date.now()), 30000);
     const stops: UnlistenFn[] = [];
     let stateChanged = false;
     async function subscribe<T>(name: string, receive: (payload: T) => void) {
@@ -165,6 +320,7 @@
         });
         if (!alive) return;
         await subscribe<number>("stick-pruned", (recency) => {
+          recount();
           prunedThrough = Math.max(recency, prunedThrough);
           rows = rows.filter((row) => row.recency > prunedThrough);
           for (const status of Object.values(deliveries)) {
@@ -174,16 +330,31 @@
         });
         if (!alive) return;
         await subscribe<Entry>("stick-entry", (e) => {
-          if (e.recency > prunedThrough && matches(e)) rows = combine([...rows, preview(e)]);
+          if (
+            shelfOpen &&
+            e.recency > prunedThrough &&
+            matches(e) &&
+            !deletedDuringPage.has(e.id)
+          ) {
+            rows = combine([...rows, preview(e)]);
+            recount();
+          }
         });
         if (!alive) return;
+        await subscribe<number>("stick-cached", (id) => {
+          const row = rows.find((r) => r.id === id);
+          if (row) row.remote = undefined;
+        });
+        await subscribe<number>("stick-deleted", remove);
+        await subscribe<number[]>("stick-evicted", removeEntries);
+        await subscribe<void>("stick-settings", showSettings);
         await subscribe<Delivery>("stick-delivery", recordDelivery);
         if (!alive) return;
         const initial = invoke<State>("get_state").then((s) => {
           if (alive && !stateChanged) deviceState = s;
         });
+        await initial;
         ready = true;
-        await Promise.all([initial, page(true)]);
       } catch (e) {
         if (alive) error = "连接本机服务失败：" + String(e);
       }
@@ -191,6 +362,9 @@
     void start();
     return () => {
       alive = false;
+      clearInterval(clock);
+      clearTimeout(noticeTimer);
+      clearTimeout(countTimer);
       generation++;
       clearTimeout(timer);
       stops.forEach((stop) => stop());
@@ -204,210 +378,296 @@
     try {
       await work();
       result = message;
+      clearTimeout(noticeTimer);
+      noticeTimer = setTimeout(() => (result = ""), 2200);
     } catch (e) {
       error = String(e);
     } finally {
       busy = false;
     }
   }
-  async function openModal(kind: typeof modal) {
-    modal = kind;
+  async function openModal(next: typeof modal) {
+    modal = next;
     invite = "";
     token = "";
     result = "";
     error = "";
     await tick();
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
     dialogOpen = true;
   }
   function close() {
     dialog.close();
   }
   function deliveryLabel(d: Delivery) {
-    if (!d.total) return "发送时无在线设备";
-    return d.confirmed === d.total
-      ? "已全部送达"
-      : "已确认 " + d.confirmed + " / " + d.total;
+    if (!d.total) return "";
+    return d.confirmed === d.total ? "已全部送达" : "已确认 " + d.confirmed + " / " + d.total;
   }
 </script>
 
-<header>
-  <div class="bar">
-    <a
-      class="brand"
-      href="#history"
-      onclick={() => (section = "history")}
-      aria-label="Stick 历史记录"
-    >
-      <span class="mark" aria-hidden="true">▤</span>Stick
-    </a><span class="product">局域网剪贴板</span><span class="local">
-      <i class:active={!!deviceState}></i>{deviceState?.deviceName ??
-        "本机服务"}
-    </span>
-  </div>
-</header>
-<main>
-  <aside>
-    <nav aria-label="工作区">
-      <button
-        class:selected={section === "history"}
-        aria-current={section === "history" ? "page" : undefined}
-        onclick={() => (section = "history")}
-      >
-        <span aria-hidden="true">▤</span> 历史记录
-      </button><button
-        class:selected={section === "devices"}
-        aria-current={section === "devices" ? "page" : undefined}
-        onclick={() => (section = "devices")}
-      >
-        <span aria-hidden="true">▦</span> 设备与配对
+<svelte:window onkeydown={keydown} />
+
+{#snippet status()}
+  {#if error && !dialogOpen}<div class="alert" role="alert">
+      {error}<button aria-label="关闭错误" class="icon" onclick={() => (error = "")}>
+        <Icon name="close" />
       </button>
-    </nav>
-    <div class="network">
-      <i class:active={online > 0}></i><span>
-        {deviceState ? online + " 台设备在线" : "等待本机服务"}
-      </span>
-    </div>
-  </aside>
-  <section class="content">
-    <div class="title">
-      <h1>{section === "history" ? "历史记录" : "设备与配对"}</h1>
-      {#if section === "history"}<button
-          class="primary"
-          disabled={!ready}
-          onclick={() => openModal("send")}
+    </div>{/if}
+  {#if result && !dialogOpen}<div class="notice toast" role="status">
+      <Icon name="check" />{result}
+    </div>{/if}
+{/snippet}
+<div class="preferences">
+  <aside>
+    <nav aria-label="设置分类">
+      {#each sections.filter((item) => !mobile || item !== "keyboard") as item}
+        <button
+          class:selected={section === item}
+          aria-current={section === item ? "page" : undefined}
+          onclick={() => (section = item)}
         >
-          ＋ 发送文本
-        </button>{/if}
-    </div>
-    {#if error && !dialogOpen}<div class="alert" role="alert">{error}</div>{/if}
-    {#if result && !dialogOpen}<div class="notice" role="status">
-        {result}
-      </div>{/if}
-    {#if section === "history"}
-      <div class="tools">
-        <label class="search">
-          <span aria-hidden="true">⌕</span><input
-            type="search"
-            placeholder="搜索历史文本"
-            aria-label="搜索历史文本"
-            bind:value={input}
-            oninput={search}
-          />
-        </label><button
-          disabled={!ready || busy}
-          onclick={() =>
-            action(() => invoke("import_clipboard"), "已导入剪贴板")}
-        >
-          从剪贴板导入
+          <span class="category-icon {item}"><Icon name={item} size={15} /></span>
+          {categories[item]}
         </button>
-      </div>
-      {#if rows.length}
-        <ul class="entries">
-          {#each rows as e (e.id)}
-            <li>
-              <div class="meta">
-                <strong>{e.source}</strong><time
-                  datetime={new Date(e.createdAt).toISOString()}
-                >
-                  {dateFormat.format(e.createdAt)}
-                </time>
+      {/each}
+    </nav>
+  </aside>
+  <main>
+    <div class="title">
+      <h1>{categories[section]}</h1>
+      {#if !native}
+        <button disabled={!ready} onclick={openShelf}>
+          <Icon name="history" />快速粘贴
+        </button>
+      {/if}
+    </div>
+    {#if !shelfOpen}{@render status()}{/if}
+    {#if deviceState}
+      <Preferences
+        {section}
+        saved={deviceState.settings ?? defaults}
+        platform={deviceState.platform}
+        captureImages={deviceState.captureImages ?? true}
+        {busy}
+        {action}
+      />
+    {/if}
+    {#if section === "devices"}
+      <section class="pref-block">
+        <div class="pref-row">
+          <span class="field-name">本机</span>
+          <div class="device">
+            <strong>{deviceState?.deviceName ?? "连接中"}</strong>
+            {#if deviceState?.groupId}
+              <details>
+                <summary>设备组编号</summary>
+                <code>{deviceState.groupId}</code>
+              </details>
+            {:else if deviceState}
+              <span class="help">尚未配对</span>
+            {/if}
+          </div>
+        </div>
+        <div class="pref-row">
+          <span class="field-name">配对</span>
+          <div class="actions">
+            <button disabled={!deviceState} onclick={() => openModal("invite")}>创建邀请</button>
+            <button
+              disabled={!deviceState || deviceState.groupId !== null}
+              onclick={() => openModal("join")}
+            >
+              使用邀请加入
+            </button>
+          </div>
+        </div>
+      </section>
+      <section class="pref-block">
+        <div class="pref-row">
+          <span class="field-name">组内设备</span>
+          <div class="peers">
+            {#each deviceState?.peers ?? [] as peer (peer.id)}
+              <div>
+                <span>{peer.name}</span>
+                <span class="connection">
+                  <i class:online={peer.online}></i>{peer.online ? "在线" : "离线"}
+                </span>
               </div>
-              <pre>{e.preview}</pre>
-              <div class="foot">
-                <small>
-                  {deliveries[e.recency]?.id === e.id ? deliveryLabel(deliveries[e.recency]) : ""}
-                </small><button
+            {:else}
+              <span class="help">暂无其他设备</span>
+            {/each}
+          </div>
+        </div>
+      </section>
+      <section class="pref-block">
+        <div class="pref-row">
+          <span class="field-name">手动发送</span>
+          <div>
+            <div class="actions">
+              <button
+                aria-label="从剪贴板导入"
+                disabled={!ready || busy}
+                onclick={() => action(() => invoke("import_clipboard"), "已导入剪贴板")}
+              >
+                从剪贴板导入
+              </button>
+              <button disabled={!ready} onclick={() => openModal("send")}>发送文本</button>
+            </div>
+            <p class="help">仅发送给当前在线的设备，离线期间不补发。</p>
+            {#if latestDelivery}<p class="help" role="status">
+                {deliveryLabel(latestDelivery)}
+              </p>{/if}
+          </div>
+        </div>
+      </section>
+    {/if}
+  </main>
+</div>
+<dialog
+  bind:this={shelf}
+  class="shelf {deviceState?.settings?.edge ?? 'bottom'}"
+  onclose={resetShelf}
+  aria-label="快速粘贴"
+>
+  {#if shelfOpen}
+    {@render status()}
+    <div class="tools">
+      <label class="search">
+        <Icon name="search" size={17} />
+        <input
+          type="search"
+          placeholder="搜索剪贴板"
+          aria-label="搜索历史文本"
+          bind:this={searchBox}
+          bind:value={input}
+          oninput={search}
+        />
+        {#if !mobile && !input}<kbd>{mod} F</kbd>{/if}
+      </label>
+      <div class="filters" role="group" aria-label="按类型筛选">
+        {#each filters.filter((t) => !mobile || t !== "image") as type}
+          <button
+            class:selected={kind === type}
+            aria-pressed={kind === type}
+            onclick={() => selectType(type)}
+          >
+            {types[type]}
+          </button>
+        {/each}
+      </div>
+      <span class="count" title="已显示 / 匹配总数">
+        {rows.length} / {Math.max(rows.length, total)}
+      </span>
+      <button class="icon gear" aria-label="设置" onclick={showSettings}>
+        <Icon name="settings" size={19} />
+      </button>
+      <button class="icon dismiss" aria-label="关闭历史" onclick={() => shelf.close()}>
+        <Icon name="close" size={18} />
+      </button>
+    </div>
+    {#if rows.length}
+      <ul class="entries" bind:this={grid}>
+        {#each rows as e (e.id)}
+          <li class:selected={selected?.id === e.id} class={e.kind}>
+            <button
+              class="select-card"
+              title={e.source +
+                " · " +
+                dateFormat.format(e.createdAt) +
+                (deliveries[e.recency]?.total === 0 ? " · 发送时无在线设备" : "")}
+              aria-label={types[e.kind] + " · " + e.source + " · " + e.preview.slice(0, 60)}
+              aria-pressed={selected?.id === e.id}
+              onfocus={() => (selection = e.id)}
+              onclick={() => (selection = e.id)}
+              ondblclick={() => copy(e)}
+            ></button>
+            <div class="meta">
+              {#if e.icon}
+                <img src={"data:image/png;base64," + e.icon} alt="" width="17" height="17" />
+              {:else}
+                <span class="badge"><Icon name={e.kind} size={13} /></span>
+              {/if}
+              <strong title={e.source}>
+                {e.source === deviceState?.deviceName ? "本机" : e.source}
+              </strong>
+              <div class="item-actions">
+                <button
+                  class="icon"
                   disabled={busy}
-                  onclick={() =>
-                    action(
-                      () => invoke("copy_entry", { id: e.id }),
-                      "已复制文本",
-                    )}
+                  aria-label="复制"
+                  title={e.kind === "image" ? "复制图片" : "复制并同步到在线设备"}
+                  onclick={() => copy(e)}
                 >
-                  复制
-                </button><button
-                  class="delete"
+                  <Icon name="copy" size={15} />
+                </button>
+                <button
+                  class="icon delete"
                   disabled={busy}
-                  onclick={() =>
-                    action(async () => {
-                      await invoke("delete_entry", { id: e.id });
-                      remove(e.id);
-                    }, "已删除记录")}
+                  aria-label="删除"
+                  title="删除"
+                  onclick={() => erase(e)}
                 >
-                  删除
+                  <Icon name="delete" size={15} />
                 </button>
               </div>
-            </li>
-          {/each}
-        </ul>
-      {:else}
-        <div class="empty">
-          <div class="paper" aria-hidden="true"><b></b><b></b><b></b></div>
-          <h2>
-            {loading
-              ? "正在读取历史"
-              : !ready || error
-                ? "历史暂不可用"
-                : input.trim()
-                  ? "没有匹配的记录"
-                  : "暂无剪贴记录"}
-          </h2>
-          <p>
-            {input.trim()
-              ? "试试其他关键词。"
-              : "在这里查看本机和组内设备收发的文本。"}
-          </p>
-        </div>
-      {/if}
-      {#if more}<button
-          class="load"
-          disabled={loading}
-          onclick={() => page(false)}
-        >
-          {loading ? "读取中…" : "加载更多"}
-        </button>{/if}
+            </div>
+            <div class="payload">
+              {#if e.kind === "image" && e.thumbnail}
+                <img
+                  src={"data:image/png;base64," + e.thumbnail}
+                  alt={"图片 " + e.detail}
+                  loading="lazy"
+                />
+              {:else if e.kind === "color"}
+                <div class="swatch" style:background-color={e.detail}></div>
+                <pre>{e.preview}</pre>
+              {:else}
+                {#if e.kind === "link"}<b>{e.detail}</b>{/if}
+                <pre>{e.preview}</pre>
+              {/if}
+            </div>
+            <div class="foot">
+              <span>{types[e.kind]}{e.remote ? " · 待下载" : ""}</span>
+              <small>
+                {deliveries[e.recency]?.id === e.id ? deliveryLabel(deliveries[e.recency]) : ""}
+              </small>
+              <time
+                datetime={new Date(e.createdAt).toISOString()}
+                title={dateFormat.format(e.createdAt)}
+              >
+                {age(e.createdAt)}
+              </time>
+            </div>
+          </li>
+        {/each}
+      </ul>
     {:else}
-      <div class="card">
-        <h2>设备组</h2>
+      <div class="empty">
+        <div class="empty-icon"><Icon name={kind === "all" ? "clipboard" : kind} size={30} /></div>
+        <h2>
+          {loading
+            ? "正在读取历史"
+            : !ready || error
+              ? "历史暂不可用"
+              : input.trim()
+                ? "没有匹配的记录"
+                : kind === "all"
+                  ? "暂无剪贴记录"
+                  : "还没有" + types[kind] + "记录"}
+        </h2>
         <p>
-          {deviceState?.groupId
-            ? "已加入设备组"
-            : deviceState
-              ? "本机尚未加入设备组"
-              : "本机状态暂不可用"}
+          {input.trim()
+            ? "试试其他关键词或类型。"
+            : mobile
+              ? "导入剪贴板或接收其他在线设备发送的文本。"
+              : "复制的内容会按类型自动归类。"}
         </p>
-        {#if deviceState?.groupId}<code>{deviceState.groupId}</code>{/if}
-        <div class="actions">
-          <button
-            class="primary"
-            disabled={!deviceState}
-            onclick={() => openModal("invite")}
-          >
-            创建邀请
-          </button><button
-            disabled={!deviceState || deviceState.groupId !== null}
-            onclick={() => openModal("join")}
-          >
-            使用邀请加入
-          </button>
-        </div>
-      </div>
-      <h2 class="sub">组内设备</h2>
-      <div class="card peers">
-        {#if deviceState}{#each deviceState.peers as peer (peer.id)}<div>
-              <strong>{peer.name}</strong><span>
-                <i class:active={peer.online}></i>{peer.online
-                  ? "在线"
-                  : "离线"}
-              </span>
-            </div>{:else}<p>暂无其他设备</p>{/each}{:else}<p>
-            等待读取设备列表
-          </p>{/if}
       </div>
     {/if}
-  </section>
-</main>
+    {#if more}<button class="load" disabled={loading} onclick={() => page(false)}>
+        {loading ? "读取中…" : "加载更多"}
+      </button>{/if}
+  {/if}
+</dialog>
 <dialog
   bind:this={dialog}
   onclose={() => {
@@ -419,18 +679,13 @@
 >
   <div class="title">
     <h2 id="dialog-title">
-      {modal === "send"
-        ? "发送文本"
-        : modal === "join"
-          ? "加入设备组"
-          : "邀请设备"}
+      {modal === "send" ? "发送文本" : modal === "join" ? "加入设备组" : "邀请设备"}
     </h2>
-    <button aria-label="关闭" onclick={close}>×</button>
+    <button class="icon" aria-label="关闭" onclick={close}><Icon name="close" size={18} /></button>
   </div>
   {#if modal === "send"}
     <label>
-      文本内容<textarea placeholder="粘贴或输入文本…" bind:value={draft}
-      ></textarea>
+      文本内容<textarea placeholder="粘贴或输入文本…" bind:value={draft}></textarea>
     </label><button
       class="primary"
       disabled={busy || !draft.trim()}
@@ -445,8 +700,7 @@
     </button>
   {:else if modal === "join"}
     <label>
-      邀请令牌<textarea bind:value={invite} placeholder="粘贴对方提供的邀请令牌"
-      ></textarea>
+      邀请令牌<textarea bind:value={invite} placeholder="粘贴对方提供的邀请令牌"></textarea>
     </label><button
       class="primary"
       disabled={busy || !invite.trim() || deviceState?.groupId !== null}
@@ -460,18 +714,13 @@
     </button>
   {:else}
     <p>
-      请通过可信渠道将一次性邀请交给对方。{deviceState?.groupId
-        ? ""
-        : "创建邀请时将建立设备组。"}
+      请通过可信渠道将一次性邀请交给对方。{deviceState?.groupId ? "" : "创建邀请时将建立设备组。"}
     </p>
     {#if token}<label>
-        邀请令牌<textarea
-          readonly
-          value={token}
-          onfocus={(e) => e.currentTarget.select()}></textarea>
+        邀请令牌<textarea readonly value={token} onfocus={(e) => e.currentTarget.select()}
+        ></textarea>
       </label><button
-        onclick={() =>
-          action(() => navigator.clipboard.writeText(token), "已复制邀请")}
+        onclick={() => action(() => navigator.clipboard.writeText(token), "已复制邀请")}
       >
         复制邀请
       </button>

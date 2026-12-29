@@ -224,3 +224,321 @@ fn migration_rebuilds_totals_preserves_peers_retries_and_old_sequence() {
     drop((db, second, raw));
     std::fs::remove_file(file).unwrap();
 }
+
+#[test]
+fn shelf_filters_before_paging_preserve_payloads() {
+    let mut db = History::open(":memory:").unwrap();
+    for (value, kind, detail) in [
+        (" #fC0\n", "color", "#ffcc00"),
+        ("#11223388", "color", "#11223388"),
+        ("FFC300", "color", "#ffc300"),
+        ("rgb(12, 34, 56)", "color", "#0c2238"),
+        ("rgba(255,0,0,0.5)", "color", "#ff000080"),
+        ("hsl(120, 100%, 50%)", "color", "#00ff00"),
+        ("hsl(240deg 100% 50% / 50%)", "color", "#0000ff80"),
+        ("RGB(255 0 125)", "color", "#ff007d"),
+        ("https://EXAMPLE.org/foo?q=bar", "link", "example.org"),
+        ("www.example.org/path", "link", "www.example.org"),
+        ("123456", "text", ""),
+        ("rgb(300,1,2)", "text", ""),
+        ("rgb(2,,3,4)", "text", ""),
+        ("rgb(255 0 125 0.4)", "text", ""),
+        ("rgb(1, 2, 3 / .1)", "text", ""),
+        ("foo #fc0", "text", ""),
+        ("https://a.b and more", "text", ""),
+        ("javascript:alert(1)", "text", ""),
+    ] {
+        let e = db.append(value, "local", None).unwrap().unwrap();
+        assert_eq!(
+            (e.kind.as_str(), e.detail.as_str()),
+            (kind, detail),
+            "{value}"
+        );
+        assert_eq!(db.get(e.id).unwrap(), value);
+    }
+    for i in 0..35 {
+        db.append(&format!("new text {i}"), "local", None).unwrap();
+    }
+    let page = db.filtered("example", "link", None, 1).unwrap();
+    let next = db
+        .filtered("example", "link", Some(page[0].recency), 1)
+        .unwrap();
+    assert_eq!(next[0].detail, "example.org");
+    assert_eq!(db.count("", "color").unwrap(), 8);
+    assert_eq!(db.cards("fc0", "color").unwrap().len(), 1);
+    assert_eq!(db.cards("", "all").unwrap().len(), 20);
+    assert_eq!(db.count("example", "text").unwrap(), 0);
+}
+#[test]
+fn pictures_are_local_binary_entries_and_never_text() {
+    let mut db = History::open(":memory:").unwrap();
+    let pixels = [17, 40, 90, 255, 9, 11, 1, 10];
+    assert!(Picture::encode(10, 10, &pixels).is_err());
+    assert!(Picture::encode(u32::MAX, 10, &pixels).is_err());
+    let image = Picture::encode(2, 1, &pixels).unwrap();
+    let a = db.add_image(&image, "Sketch", None).unwrap();
+    assert!(db.get(a.id).is_err());
+    assert_eq!(
+        db.picture(a.id)
+            .unwrap()
+            .unwrap()
+            .pixels()
+            .unwrap()
+            .as_raw(),
+        &pixels
+    );
+    assert!(!db.cards("", "image").unwrap()[0]
+        .thumbnail
+        .as_ref()
+        .unwrap()
+        .is_empty());
+    let text = db.append("2 × 1", "a", None).unwrap().unwrap();
+    let b = db.add_image(&image, "Preview", None).unwrap();
+    assert_eq!(a.id, b.id);
+    assert!(b.recency > text.recency);
+    assert_eq!(db.count("", "image").unwrap(), 1);
+    assert_eq!(db.list("", None, 10).unwrap().len(), 2);
+    assert_eq!(db.cards("", "image").unwrap()[0].source, "Preview");
+    db.delete(a.id).unwrap();
+    assert!(db.picture(a.id).unwrap().is_none());
+    assert_eq!(db.count("", "all").unwrap(), 1);
+}
+
+#[test]
+fn version_one_becomes_filterable_and_keeps_images_and_preferences_after_restart() {
+    let file = std::env::temp_dir().join(format!("stick-v1-{}.sqlite", std::process::id()));
+    let raw = rusqlite::Connection::open(&file).unwrap();
+    raw.execute_batch("
+        PRAGMA user_version=1;
+        CREATE TABLE history(id INTEGER PRIMARY KEY,text TEXT NOT NULL UNIQUE,size INTEGER NOT NULL);
+        CREATE TABLE latest(id INTEGER PRIMARY KEY REFERENCES history,source TEXT NOT NULL,created INTEGER NOT NULL,recency INTEGER NOT NULL UNIQUE);
+        CREATE TABLE totals(id INTEGER PRIMARY KEY,bytes INTEGER NOT NULL,rows INTEGER NOT NULL,clock INTEGER NOT NULL);
+        INSERT INTO history VALUES(5,'#Ff0',4),(7,'https://example.org',19);
+        INSERT INTO latest VALUES(5,'Sketch',100,20),(7,'Browser',200,10);
+        INSERT INTO totals VALUES(1,23,2,20);
+    ").unwrap();
+    let mut db = History::open(&file).unwrap();
+    let colors = db.cards("", "color").unwrap();
+    assert_eq!(colors[0].detail, "#ffff00");
+    assert_eq!(colors[0].recency, 20);
+    assert_eq!(db.get(5).unwrap(), "#Ff0");
+    assert_eq!(db.cards("exa", "link").unwrap()[0].source, "Browser");
+    assert!(db.capture_images().unwrap());
+    db.set_capture_images(false).unwrap();
+    let image = Picture::encode(1, 1, &[1, 2, 3, 255]).unwrap();
+    let id = db.add_image(&image, "Editor", None).unwrap().id;
+    assert_eq!(id, 21);
+    drop(db);
+    let mut reopened = History::open(&file).unwrap();
+    assert!(!reopened.capture_images().unwrap());
+    assert_eq!(
+        reopened
+            .picture(id)
+            .unwrap()
+            .unwrap()
+            .pixels()
+            .unwrap()
+            .as_raw(),
+        &[1, 2, 3, 255]
+    );
+    reopened.delete(id).unwrap();
+    assert_eq!(
+        raw.query_row("SELECT bytes,rows,image_bytes FROM totals", [], |r| Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?
+        )))
+        .unwrap(),
+        (23, 2, 0)
+    );
+    drop((reopened, raw));
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn text_budget_evicts_text_without_losing_older_pictures() {
+    let mut db = History::open(":memory:").unwrap();
+    let pic = Picture::encode(1, 1, &[2, 3, 4, 255]).unwrap();
+    let id = db.add_image(&pic, "Editor", None).unwrap().id;
+    let old = db.append("A", "Text", None).unwrap().unwrap();
+    let body = "b".repeat(MAX_TEXT - 2);
+    for i in 0..MAX_BYTES / MAX_TEXT {
+        let e = db
+            .append(&format!("{i:02}{body}"), "Editor", None)
+            .unwrap()
+            .unwrap();
+        if i + 1 == MAX_BYTES / MAX_TEXT {
+            assert_eq!(e.evicted_ids, vec![old.id]);
+            assert_eq!(e.pruned_through, None);
+        }
+    }
+    assert!(db.picture(id).unwrap().is_some());
+}
+
+#[test]
+fn source_icon_tracks_local_app_and_is_cleared_on_remote_copy() {
+    let mut db = History::open(":memory:").unwrap();
+    let icon = encode_icon(&[255; 32 * 32 * 4]).unwrap();
+    let entry = db.local_text("hello", "Editor", Some(&icon)).unwrap();
+    let stored = db.cards("hello", "all").unwrap().remove(0);
+    assert_eq!(stored.icon, entry.icon);
+    assert_eq!(
+        thumbnail_rgba(stored.icon.as_deref().unwrap())
+            .unwrap()
+            .dimensions(),
+        (32, 32)
+    );
+    db.append("hello", "Phone", Some(("p", "1"))).unwrap();
+    let peer = db.cards("hello", "all").unwrap().remove(0);
+    assert_eq!(peer.id, entry.id);
+    assert!(peer.icon.is_none());
+}
+
+#[test]
+fn startup_removes_day_old_images_and_keeps_text() {
+    let path = std::env::temp_dir().join(format!("stick-expire-{}.sqlite", std::process::id()));
+    let mut db = History::open(&path).unwrap();
+    let pic = Picture::encode(1, 1, &[0, 1, 2, 255]).unwrap();
+    let entry = db.add_image(&pic, "editor", None).unwrap();
+    db.append("keep", "editor", None).unwrap();
+    drop(db);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute("UPDATE latest SET created=created-86400001", [])
+        .unwrap();
+    let db = History::open(&path).unwrap();
+    assert_eq!(db.count("", "image").unwrap(), 0);
+    assert!(db.picture(entry.id).unwrap().is_none());
+    assert_eq!(db.count("", "text").unwrap(), 1);
+    assert_eq!(
+        raw.query_row("SELECT image_bytes FROM totals", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    drop((db, raw));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn retention_preview_is_non_destructive_and_limits_survive_reopen() {
+    let path = std::env::temp_dir().join(format!("stick-policy-{}.sqlite", std::process::id()));
+    let mut db = History::open(&path).unwrap();
+    for s in ["old", "one", "two", "three"] {
+        db.append(s, "Phone", None).unwrap();
+    }
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute("UPDATE latest SET created=created-7200000 WHERE id=1", [])
+        .unwrap();
+    let mut policy = Settings {
+        hours: 1,
+        limit: 2,
+        image_hours: 24,
+        edge: Edge::Left,
+        ..Default::default()
+    };
+    assert_eq!(db.preview_retention(policy).unwrap(), 2);
+    assert_eq!(db.count("", "all").unwrap(), 4);
+    assert!(db.save_settings(policy, 0).is_err());
+    assert_eq!(db.save_settings(policy, 2).unwrap().len(), 2);
+    drop(db);
+    let mut db = History::open(&path).unwrap();
+    assert_eq!(db.settings().unwrap(), policy);
+    db.append("four", "here", None).unwrap();
+    assert_eq!(db.count("", "all").unwrap(), 2);
+    assert_eq!(db.count("three", "text").unwrap(), 1);
+    policy.limit = 0;
+    assert!(db.save_settings(policy, 0).is_err());
+    raw.execute("UPDATE latest SET created=created-3600001", [])
+        .unwrap();
+    assert_eq!(db.expire().unwrap().len(), 2);
+    drop((db, raw));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn only_announced_images_can_be_pulled_and_late_bytes_cannot_revive_deleted_images() {
+    let mut a = History::open(":memory:").unwrap();
+    let mut b = History::open(":memory:").unwrap();
+    let pic = Picture::encode(300, 200, &[255; 300 * 200 * 4]).unwrap();
+    let local = a.add_image(&pic, "A", None).unwrap();
+    assert!(a.shared_png("private").unwrap().is_none());
+    a.share(local.id, "ticket").unwrap();
+    let data = pic.offer().unwrap();
+    assert!(Picture::from_offer(&data[..20]).is_err());
+    let preview = Picture::from_offer(&data).unwrap();
+    let e = b
+        .remote_image(&preview, "A", "peer", "ticket")
+        .unwrap()
+        .unwrap();
+    assert_eq!(e.remote.as_deref(), Some("peer"));
+    assert!(b.picture(e.id).unwrap().is_none());
+    assert_eq!(b.image_source(e.id).unwrap().unwrap().1, "ticket");
+    assert!(b
+        .remote_image(&preview, "A", "peer", "ticket")
+        .unwrap()
+        .is_none());
+    let png = a.shared_png("ticket").unwrap().unwrap();
+    assert!(b.cache_image(e.id, b"bad").is_err());
+    b.cache_image(e.id, &png).unwrap();
+    assert_eq!(
+        b.picture(e.id)
+            .unwrap()
+            .unwrap()
+            .pixels()
+            .unwrap()
+            .dimensions(),
+        (300, 200)
+    );
+    assert!(b.cards("", "image").unwrap()[0].remote.is_none());
+    assert!(b.shared_png("ticket").unwrap().is_none());
+    b.delete(e.id).unwrap();
+    assert!(b.cache_image(e.id, &png).is_err());
+    assert_eq!(b.count("", "image").unwrap(), 0);
+    a.delete(local.id).unwrap();
+    assert!(a.shared_png("ticket").unwrap().is_none());
+}
+
+#[test]
+fn small_images_send_only_a_reduced_preview_and_disabling_sync_revokes_offers() {
+    let mut db = History::open(":memory:").unwrap();
+    let original = Picture::encode(48, 28, &[123; 48 * 28 * 4]).unwrap();
+    let offer = original.offer().unwrap();
+    assert_ne!(&offer[40..], original.bytes());
+    let thumb = Picture::from_offer(&offer).unwrap();
+    let mut other = History::open(":memory:").unwrap();
+    let row = other
+        .remote_image(&thumb, "A", "peer", "key")
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.detail, "48 × 28");
+    assert!(
+        thumbnail_rgba(row.thumbnail.as_ref().unwrap())
+            .unwrap()
+            .width()
+            < 48
+    );
+    let id = db.add_image(&original, "A", None).unwrap().id;
+    db.share(id, "key").unwrap();
+    db.save_settings(
+        Settings {
+            sync_images: false,
+            ..Default::default()
+        },
+        0,
+    )
+    .unwrap();
+    db.save_settings(Settings::default(), 0).unwrap();
+    assert!(db.shared_png("key").unwrap().is_none());
+    assert!(db.picture(id).unwrap().is_some());
+}
+
+#[test]
+fn paging_can_reach_older_filtered_history() {
+    let mut db = History::open(":memory:").unwrap();
+    for i in 0..54 {
+        db.append(&format!("letter {i}"), "editor", None).unwrap();
+    }
+    db.append("#abcdef", "editor", None).unwrap();
+    let page = db.card_page("letter", "text", 40).unwrap();
+    assert_eq!(page.len(), 14);
+    assert_eq!(page.last().unwrap().text, "letter 0");
+}

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -14,12 +14,23 @@ pub(crate) fn show(app: &AppHandle) {
     }
 }
 pub fn install(app: &AppHandle) -> Result<()> {
-    let open = MenuItem::with_id(app, "show", "Open Stick", true, None::<&str>)?;
-    let paste = MenuItem::with_id(app, "paste", "Quick Paste", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Stick", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &paste, &quit])?;
+    let open = MenuItem::with_id(app, "show", "设置", true, None::<&str>)?;
+    let paste = MenuItem::with_id(app, "paste", "快速粘贴", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出 Stick", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&paste, &open, &quit])?;
     let tray = TrayIconBuilder::with_id("stick")
         .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                crate::platform::panel::toggle(tray.app_handle());
+            }
+        })
         .tooltip("Stick")
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show(app),
@@ -46,12 +57,12 @@ pub fn install(app: &AppHandle) -> Result<()> {
     for (shortcut, label, action) in [
         (
             "CommandOrControl+Alt+Shift+V",
-            "Open Stick",
+            "设置",
             show as fn(&AppHandle),
         ),
         (
             "CommandOrControl+Shift+V",
-            "Quick Paste",
+            "快速粘贴",
             crate::platform::panel::toggle,
         ),
     ] {
@@ -64,8 +75,11 @@ pub fn install(app: &AppHandle) -> Result<()> {
             })
             .is_err()
         {
-            app.state::<crate::Host>().startup_warnings.lock().push(format!(
-                "Cannot register {shortcut}. Use {label} in the tray menu, or release the shortcut in the other app and restart Stick."
+            app.state::<crate::Host>()
+                .startup_warnings
+                .lock()
+                .push(format!(
+                "无法注册 {shortcut}，请在托盘菜单中选择「{label}」，或解除快捷键冲突后重启 Stick。"
             ));
         }
     }

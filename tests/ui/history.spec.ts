@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 type Entry = { id: number; recency: number; text: string; source: string; createdAt: number };
 declare global {
@@ -7,8 +7,10 @@ declare global {
       emit(name: string, payload: unknown): void;
       resolvePage?: (entries: Entry[]) => void;
       copied: number[];
+      autostart: boolean;
+      saved?: { limit: number; edge: string };
       deleted: number[];
-      requests: { query: string; before: number | null }[];
+      requests: { query: string; before: number | null; kind: string }[];
     };
   }
 }
@@ -26,6 +28,7 @@ test.beforeEach(async ({ page }) => {
     const names = new Map<string, number>();
     const fixture: Window["fixture"] = {
       copied: [],
+      autostart: false,
       deleted: [],
       requests: [],
       emit(name, payload) {
@@ -44,7 +47,17 @@ test.beforeEach(async ({ page }) => {
         },
         async invoke(
           cmd: string,
-          args: { event: string; handler: number; id: number; query: string; before: number | null },
+          args: {
+            event: string;
+            enabled?: boolean;
+            settings: { limit: number; edge: string };
+            confirmed: number;
+            handler: number;
+            id: number;
+            query: string;
+            before: number | null;
+            kind: string;
+          },
         ) {
           switch (cmd) {
             case "plugin:event|listen":
@@ -57,8 +70,27 @@ test.beforeEach(async ({ page }) => {
                 peers: [],
                 platform: "linux",
               };
+            case "autostart":
+              if (args?.enabled !== undefined) fixture.autostart = args.enabled;
+              return fixture.autostart;
+            case "preview_settings":
+              return args.settings.limit === 25 ? 3 : 0;
+            case "save_settings":
+              if (args.settings.limit === 25 && args.confirmed !== 3)
+                throw Error("missing confirmation");
+              fixture.saved = args.settings;
+              fixture.emit("stick-state", {
+                deviceName: "测试机",
+                groupId: "同组",
+                peers: [],
+                platform: "linux",
+                settings: args.settings,
+              });
+              return;
+            case "history_count":
+              return document.querySelectorAll(".entries li").length;
             case "list_history":
-              fixture.requests.push({query: args.query, before: args.before});
+              fixture.requests.push({ query: args.query, before: args.before, kind: args.kind });
               return new Promise<Entry[]>((resolve) => {
                 fixture.resolvePage = resolve;
               });
@@ -76,12 +108,14 @@ test.beforeEach(async ({ page }) => {
     });
   });
   await page.goto("/");
-  await page.waitForFunction(() => !!window.fixture.resolvePage);
 });
+async function openShelf(page: Page) {
+  await page.getByRole("button", { name: "快速粘贴", exact: true }).click();
+  await page.waitForFunction(() => !!window.fixture.resolvePage);
+}
 
-test("淘汰边界覆盖并发快照、陈旧事件和分页，长文本按原 ID 复制", async ({
-  page,
-}) => {
+test("淘汰边界覆盖并发快照、陈旧事件和分页，长文本按原 ID 复制", async ({ page }) => {
+  await openShelf(page);
   const old = entry(120, "已淘汰");
   const kept = entry(145, "甲".repeat(399) + "😀" + "乙".repeat(2000));
   await page.evaluate(
@@ -93,7 +127,11 @@ test("淘汰边界覆盖并发快照、陈旧事件和分页，长文本按原 I
       emit("stick-entry", old);
       emit("stick-delivery", { id: old.id, recency: old.recency, total: 1, confirmed: 1 });
       resolvePage!(
-        Array.from({ length: 30 }, (_, i) => ({ ...kept, id: kept.id - i, recency: kept.recency - i })),
+        Array.from({ length: 30 }, (_, i) => ({
+          ...kept,
+          id: kept.id - i,
+          recency: kept.recency - i,
+        })),
       );
     },
     { old, kept },
@@ -106,14 +144,11 @@ test("淘汰边界覆盖并发快照、陈旧事件和分页，长文本按原 I
   expect(await page.evaluate(() => window.fixture.copied)).toEqual([145]);
   await page.evaluate(() => window.fixture.emit("stick-pruned", 144));
   await expect(rows).toHaveCount(1);
-  await page.evaluate(() =>
-    window.fixture.emit("stick-error", "剪贴板权限被拒绝"),
-  );
+  await page.evaluate(() => window.fixture.emit("stick-error", "剪贴板权限被拒绝"));
   await expect(page.getByRole("alert")).toHaveText("剪贴板权限被拒绝");
+  await page.keyboard.press("Escape");
   await page.getByRole("button", { name: /设备与配对/ }).click();
-  await expect(
-    page.getByRole("button", { name: "使用邀请加入" }),
-  ).toBeDisabled();
+  await expect(page.getByRole("button", { name: "使用邀请加入" })).toBeDisabled();
   await page.evaluate(() =>
     window.fixture.emit("stick-state", {
       deviceName: "测试机",
@@ -122,28 +157,30 @@ test("淘汰边界覆盖并发快照、陈旧事件和分页，长文本按原 I
       platform: "linux",
     }),
   );
-  await expect(
-    page.getByRole("button", { name: "使用邀请加入" }),
-  ).toBeEnabled();
+  await expect(page.getByRole("button", { name: "使用邀请加入" })).toBeEnabled();
 });
 
 test("重复制按 recency 置顶，合并分页快照并隔离每次投递", async ({ page }) => {
-  const initial = Array.from({length: 30}, (_, i) => entry(100 - i, "记录" + i, 300 - i));
+  await openShelf(page);
+  const initial = Array.from({ length: 30 }, (_, i) => entry(100 - i, "记录" + i, 300 - i));
   const text = "乙".repeat(500) + "Needle";
   const old = entry(5, text, 210);
-  const promoted = {...old, recency: 301, source: "新设备"};
+  const promoted = { ...old, recency: 301, source: "新设备" };
   await page.evaluate((entries) => window.fixture.resolvePage!(entries), initial);
   const rows = page.locator(".entries li");
   await expect(rows).toHaveCount(30);
-  await page.getByRole("button", {name: "加载更多"}).click();
+  await page.getByRole("button", { name: "加载更多" }).click();
   await expect.poll(() => page.evaluate(() => window.fixture.requests.at(-1)?.before)).toBe(271);
-  await page.evaluate(({old, promoted}) => {
-    const f = window.fixture;
-    f.emit("stick-entry", promoted);
-    f.emit("stick-entry", old);
-    f.resolvePage!([old]);
-    f.emit("stick-delivery", {id: old.id, recency: old.recency, confirmed: 1, total: 1});
-  }, {old, promoted});
+  await page.evaluate(
+    ({ old, promoted }) => {
+      const f = window.fixture;
+      f.emit("stick-entry", promoted);
+      f.emit("stick-entry", old);
+      f.resolvePage!([old]);
+      f.emit("stick-delivery", { id: old.id, recency: old.recency, confirmed: 1, total: 1 });
+    },
+    { old, promoted },
+  );
   await expect(rows).toHaveCount(31);
   await expect(rows.first().locator("strong")).toHaveText("新设备");
   await expect(rows.first().locator("small")).toBeEmpty();
@@ -153,35 +190,255 @@ test("重复制按 recency 置顶，合并分页快照并隔离每次投递", as
   const search = page.getByRole("searchbox");
   await search.fill("无关");
   await expect.poll(() => page.evaluate(() => window.fixture.requests.at(-1)?.query)).toBe("无关");
-  await page.evaluate(({id, recency}) => {
+  await page.evaluate(({ id, recency }) => {
     const f = window.fixture;
     f.resolvePage!([]);
-    f.emit("stick-delivery", {id, recency, confirmed: 1, total: 1});
+    f.emit("stick-delivery", { id, recency, confirmed: 1, total: 1 });
   }, promoted);
   await search.fill("needle");
-  await expect.poll(() => page.evaluate(() => window.fixture.requests.at(-1)?.query)).toBe("needle");
-  await page.evaluate(({old, promoted}) => {
-    const f = window.fixture;
-    f.emit("stick-entry", promoted);
-    f.emit("stick-delivery", {id: old.id, recency: old.recency, confirmed: 0, total: 1});
-    f.resolvePage!([]);
-  }, {old, promoted});
+  await expect
+    .poll(() => page.evaluate(() => window.fixture.requests.at(-1)?.query))
+    .toBe("needle");
+  await page.evaluate(
+    ({ old, promoted }) => {
+      const f = window.fixture;
+      f.emit("stick-entry", promoted);
+      f.emit("stick-delivery", { id: old.id, recency: old.recency, confirmed: 0, total: 1 });
+      f.resolvePage!([]);
+    },
+    { old, promoted },
+  );
   await expect(rows.first().locator("small")).toHaveText("已全部送达");
   await page.evaluate((e) => {
     const f = window.fixture;
-    f.emit("stick-delivery", {id: e.id, recency: 302, confirmed: 1, total: 2});
+    f.emit("stick-delivery", { id: e.id, recency: 302, confirmed: 1, total: 2 });
   }, promoted);
   await expect(rows.first().locator("small")).toHaveText("已全部送达");
   await page.evaluate((e) => {
     const f = window.fixture;
     f.emit("stick-pruned", 301);
-    f.emit("stick-entry", {...e, recency: 302});
-    f.emit("stick-delivery", {id: e.id, recency: e.recency, confirmed: 1, total: 1});
+    f.emit("stick-entry", { ...e, recency: 302 });
+    f.emit("stick-delivery", { id: e.id, recency: e.recency, confirmed: 1, total: 1 });
   }, promoted);
   await expect(rows).toHaveCount(1);
   await expect(rows.first().locator("small")).toHaveText("已确认 1 / 2");
-  await rows.first().getByRole("button", {name: "复制"}).click();
-  await rows.first().getByRole("button", {name: "删除"}).click();
+  await rows.first().getByRole("button", { name: "复制" }).click();
+  await rows.first().getByRole("button", { name: "删除" }).click();
   await expect(rows).toHaveCount(0);
-  expect(await page.evaluate(() => [window.fixture.copied, window.fixture.deleted, window.fixture.requests.length])).toEqual([[5], [5], 4]);
+  expect(
+    await page.evaluate(() => [
+      window.fixture.copied,
+      window.fixture.deleted,
+      window.fixture.requests.length,
+    ]),
+  ).toEqual([[5], [5], 4]);
+});
+
+test("类型和关键词共同筛选，实时事件保持类型，面板删除同步", async ({ page }) => {
+  await openShelf(page);
+  const color = { ...entry(2, "#f59"), kind: "color", detail: "#ff5599" };
+  const link = { ...entry(3, "https://example.org/notes"), kind: "link", detail: "example.org" };
+  const picture = {
+    ...entry(4, "1 × 1"),
+    kind: "image",
+    detail: "1 × 1",
+    thumbnail:
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  };
+  const rows = page.locator(".entries li");
+  await page.evaluate((items) => window.fixture.resolvePage!(items), [picture, link, color]);
+  await expect(rows).toHaveCount(3);
+  await expect(rows.locator("img")).toHaveJSProperty("naturalWidth", 1);
+  await expect(rows.locator(".swatch")).toHaveCSS("background-color", "rgb(255, 85, 153)");
+  await expect(rows.locator("b")).toHaveText("example.org");
+  await page.getByRole("button", { name: "颜色", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.fixture.requests.at(-1)?.kind)).toBe("color");
+  await page.evaluate(
+    ({ color, picture }) => {
+      window.fixture.resolvePage!([color]);
+      window.fixture.emit("stick-entry", picture);
+    },
+    { color, picture },
+  );
+  await expect(rows).toHaveCount(1);
+  await page.getByRole("searchbox").fill("F59");
+  await expect
+    .poll(() => page.evaluate(() => window.fixture.requests.at(-1)))
+    .toEqual({ query: "F59", kind: "color", before: null });
+  await page.evaluate(
+    ({ color, link }) => {
+      window.fixture.resolvePage!([]);
+      window.fixture.emit("stick-entry", color);
+      window.fixture.emit("stick-entry", link);
+    },
+    { color, link },
+  );
+  await expect(rows.locator("pre")).toHaveText("#f59");
+  await page.evaluate(() => window.fixture.emit("stick-deleted", 2));
+  await expect(rows).toHaveCount(0);
+  await page.evaluate(() => window.fixture.emit("stick-settings", null));
+  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await expect(page.getByRole("heading", { name: "通用" })).toBeVisible();
+});
+
+test("卡片键盘导航、复制、删除及窄屏排版", async ({ page }) => {
+  await openShelf(page);
+  const records = [entry(3, "第一条"), entry(2, "第二条"), entry(1, "第三条")];
+  await page.evaluate((items) => window.fixture.resolvePage!(items), records);
+  const rows = page.locator(".entries li");
+  await rows.first().locator(".select-card").click();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => page.evaluate(() => window.fixture.copied)).toEqual([2]);
+  await page.keyboard.press("Control+Backspace");
+  await expect.poll(() => page.evaluate(() => window.fixture.deleted)).toEqual([2]);
+  await page.keyboard.press("Control+f");
+  await expect(page.getByRole("searchbox")).toBeFocused();
+  for (const width of [320, 375, 680, 900]) {
+    await page.setViewportSize({ width, height: 660 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+      width,
+    );
+    await expect(page.getByRole("button", { name: "图片", exact: true })).toBeVisible();
+  }
+});
+
+test("容量淘汰只移除指定记录，移动端不提供桌面自动采集开关", async ({ page }) => {
+  await openShelf(page);
+  const records = [entry(3, "最新"), entry(2, "中间"), entry(1, "保留的旧图片")];
+  await page.evaluate((items) => {
+    window.fixture.emit("stick-evicted", [2]);
+    window.fixture.resolvePage!(items);
+    window.fixture.emit("stick-state", {
+      deviceName: "手机",
+      groupId: null,
+      peers: [],
+      platform: "ios",
+    });
+  }, records);
+  await expect(page.locator(".entries li pre")).toHaveText(["最新", "保留的旧图片"]);
+  await expect(page.getByRole("button", { name: "颜色", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "设置" }).click();
+  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await expect(page.getByRole("heading", { name: "通用" })).toBeVisible();
+  await expect(page.getByRole("switch")).toHaveCount(0);
+});
+
+test("设置可修改历史保留时间、条数和图片保留时间，缩减时预览并确认", async ({ page }) => {
+  await page.getByRole("button", { name: "存储与清理" }).click();
+  await page.getByLabel("历史保留时间").selectOption("168", { timeout: 2500 });
+  const limit = page.getByLabel("最多保留条数");
+  await limit.fill("0");
+  await expect(page.getByRole("button", { name: "保存设置" })).toBeDisabled();
+  await limit.fill("25");
+  await page.getByLabel("图片保留时间").selectOption("1");
+  await page.getByRole("button", { name: "保存设置" }).click();
+  await expect(page.getByText(/清理 3 条/)).toBeVisible();
+  expect(await page.evaluate(() => window.fixture.saved)).toBeUndefined();
+  await page.getByRole("button", { name: "确认清理" }).click();
+  expect(await page.evaluate(() => window.fixture.saved)).toMatchObject({
+    limit: 25,
+    hours: 168,
+    imageHours: 1,
+  });
+  await expect(page.getByRole("dialog")).not.toBeVisible();
+});
+
+test("主窗口没有历史，浮层按选择的边缘打开", async ({ page }) => {
+  await expect(page.getByRole("heading", { name: "通用" })).toBeVisible({ timeout: 2500 });
+  await expect(page.getByRole("searchbox")).toHaveCount(0);
+  expect(await page.evaluate(() => window.fixture.requests)).toEqual([]);
+  await page.getByRole("radio", { name: "左侧" }).check();
+  await expect.poll(() => page.evaluate(() => window.fixture.saved?.edge)).toBe("left");
+  await page.getByRole("button", { name: "快速粘贴", exact: true }).click();
+  await expect(page.getByRole("searchbox")).toBeVisible();
+  const box = await page.getByRole("dialog", { name: "快速粘贴" }).boundingBox();
+  expect(box!.x).toBeLessThan(20);
+  expect(box!.width).toBeLessThan(500);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("searchbox")).toHaveCount(0);
+});
+
+test("托盘平台的启动开关读取系统状态，设置页不加载任何历史内容", async ({ page }) => {
+  await expect(page.getByRole("button", { name: "快速粘贴", exact: true })).toBeEnabled({
+    timeout: 2500,
+  });
+  await page.evaluate(() =>
+    window.fixture.emit("stick-state", {
+      deviceName: "工作电脑",
+      groupId: null,
+      peers: [],
+      platform: "windows",
+    }),
+  );
+  const startup = page.getByRole("switch", { name: /登录时自动启动/ });
+  await expect(startup).toBeEnabled();
+  await startup.check();
+  await expect.poll(() => page.evaluate(() => window.fixture.autostart)).toBe(true);
+  await expect(page.getByText(/系统托盘/).first()).toBeVisible();
+  await page.evaluate(() =>
+    window.fixture.emit("stick-entry", { id: 3, recency: 3, text: "private" }),
+  );
+  await expect(page.getByText("private")).toHaveCount(0);
+  await expect(page.getByRole("searchbox")).toHaveCount(0);
+  await page.getByRole("button", { name: "快捷键" }).click();
+  await expect(page.getByText("打开设置")).toBeVisible();
+  await page.evaluate(() => window.fixture.emit("stick-settings", null));
+  await expect(page.getByRole("heading", { name: "通用" })).toBeVisible();
+  expect(await page.evaluate(() => window.fixture.requests)).toEqual([]);
+});
+
+test("小尺寸偏好设置在桌面保持左右分栏，常用选项不需要滚动", async ({ page }) => {
+  await expect(page.getByRole("button", { name: "快速粘贴", exact: true })).toBeEnabled();
+  for (const platform of ["macos", "windows"]) {
+    for (const [width, height] of [
+      [600, 370],
+      [550, 330],
+    ]) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(
+        (platform) =>
+          window.fixture.emit("stick-state", {
+            deviceName: "办公电脑",
+            groupId: "9c06ff91-8b34-4fad-8d71-6cc21121bce0",
+            peers: [
+              { id: "1", name: "客厅电脑", online: true },
+              { id: "2", name: "家里的 Mac", online: false },
+            ],
+            platform,
+            captureImages: true,
+          }),
+        platform,
+      );
+      for (const name of ["通用", "存储与清理", "设备与配对", "快捷键"]) {
+        await page.getByRole("navigation").getByRole("button", { name }).click();
+        await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+        const layout = await page.evaluate(() => {
+          const nav = document.querySelector("nav")!.getBoundingClientRect();
+          const main = document.querySelector("main")!;
+          return {
+            twoColumns: nav.right <= main.getBoundingClientRect().left,
+            scrolls:
+              document.documentElement.scrollHeight > innerHeight ||
+              main.scrollHeight > main.clientHeight,
+            overflows:
+              document.documentElement.scrollWidth > innerWidth ||
+              main.scrollWidth > main.clientWidth,
+          };
+        });
+        expect(layout, platform + " " + name).toEqual({
+          twoColumns: true,
+          scrolls: false,
+          overflows: false,
+        });
+        if (name === "通用") {
+          await expect(page.getByRole("radio")).toHaveCount(4);
+          const strip = await page.getByRole("radiogroup").boundingBox();
+          expect(strip!.height).toBeLessThanOrEqual(36);
+          await expect(page.getByRole("switch", { name: /自动记录图片/ })).toBeChecked();
+          await expect(page.getByRole("switch", { name: /跨设备粘贴图片/ })).toBeChecked();
+        }
+      }
+    }
+  }
 });

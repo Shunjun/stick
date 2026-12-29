@@ -1,0 +1,15 @@
+{
+  "app": {
+    "windows": [
+      {
+        "title": "Stick 设置",
+        "width": 600,
+        "height": 370,
+        "minWidth": 550,
+        "minHeight": 330,
+        "visible": false,
+        "skipTaskbar": true
+      }
+    ]
+  }
+}

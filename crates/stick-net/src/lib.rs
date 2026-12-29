@@ -3,9 +3,11 @@
 mod bonjour;
 #[cfg(not(target_os = "ios"))]
 mod discovery;
+mod images;
 mod wire;
 use anyhow::{anyhow, bail, ensure, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+pub use images::ImageReply;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,6 +37,15 @@ pub struct Peer {
     pub name: String,
 }
 pub enum Event {
+    ImageOffered {
+        peer: Peer,
+        key: String,
+        preview: Vec<u8>,
+    },
+    ImageRequested {
+        key: String,
+        reply: ImageReply,
+    },
     PeersChanged,
     Received {
         peer: Peer,
@@ -134,6 +145,8 @@ struct Link {
     stop: CancellationToken,
     tx: mpsc::Sender<Arc<Vec<u8>>>,
     pending: HashSet<String>,
+    images: bool,
+    downloads: HashMap<String, images::Download>,
     generation: u64,
 }
 struct State {
@@ -406,7 +419,7 @@ impl Node {
     pub fn send_text(&self, event_id: String, text: String) -> Result<Vec<String>> {
         ensure!(!self.0.stop.is_cancelled(), "node stopped");
         ensure!(
-            valid_id(&event_id) && text.len() <= MAX_TEXT,
+            valid_id(&event_id) && event_id != images::CAP && text.len() <= MAX_TEXT,
             "invalid event id or oversized text"
         );
         let frame = Arc::new(packet(1, &event_id, text.as_bytes()));
@@ -467,6 +480,8 @@ impl Node {
                     stop: stop.clone(),
                     tx: tx.clone(),
                     pending: HashSet::new(),
+                    images: false,
+                    downloads: HashMap::new(),
                 },
             );
             generation
@@ -476,6 +491,12 @@ impl Node {
         tokio::spawn(async move {
             let (mut r, mut w) = s.into_split();
             let writer = async {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                timeout(
+                    DEADLINE,
+                    wire::send(&mut w, &c, &packet(2, images::CAP, &[])),
+                )
+                .await??;
                 while let Some(data) = rx.recv().await {
                     timeout(DEADLINE, wire::send(&mut w, &c, &data)).await??;
                 }
@@ -512,6 +533,11 @@ impl Node {
                             if link.generation != generation {
                                 break;
                             }
+                            if id == images::CAP {
+                                link.images =
+                                    cfg!(not(any(target_os = "android", target_os = "ios")));
+                                continue;
+                            }
                             if !link.pending.remove(id) {
                                 continue;
                             }
@@ -520,7 +546,20 @@ impl Node {
                                 event_id: id.to_owned(),
                             }
                         }
-                        _ => bail!("unknown frame"),
+                        kind => {
+                            let mut st = n.0.state.lock();
+                            let Some(link) = st
+                                .links
+                                .get_mut(&peer.id)
+                                .filter(|l| l.generation == generation)
+                            else {
+                                break;
+                            };
+                            let Some(event) = link.image_frame(kind, id, &p[end..])? else {
+                                continue;
+                            };
+                            event
+                        }
                     };
                     n.0.events
                         .try_send(event)

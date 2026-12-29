@@ -297,3 +297,64 @@ async fn kernel_disconnect_releases_old_generation_for_same_device() {
     b.shutdown();
     a.shutdown();
 }
+
+#[tokio::test]
+async fn image_is_pulled_by_one_peer_only_and_offline_source_fails() {
+    let dir = TempDir::new().unwrap();
+    let (a, mut ar) = node(&dir, "a").await;
+    let (b, mut br) = node(&dir, "b").await;
+    let (c, mut cr) = node(&dir, "c").await;
+    b.join_group(&invite(&a).await).await.unwrap();
+    c.join_group(&invite(&a).await).await.unwrap();
+    until_count(&a, 2).await;
+    timeout(DEADLINE, async {
+        while a.image_peers() != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    a.offer_image("ticket", b"preview").unwrap();
+    for rx in [&mut br, &mut cr] {
+        let Event::ImageOffered { peer, key, preview } =
+            timeout(DEADLINE, next_data(rx)).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(peer.id, id(&a));
+        assert_eq!(key, "ticket");
+        assert_eq!(preview, b"preview");
+    }
+    assert!(timeout(Duration::from_millis(40), next_data(&mut ar))
+        .await
+        .is_err());
+    let bytes = vec![14u8; MAX_TEXT * 3 + 11];
+    let source = id(&a);
+    let (got, ()) = tokio::join!(b.pull_image(&source, "ticket"), async {
+        let Event::ImageRequested { key, reply } =
+            timeout(DEADLINE, next_data(&mut ar)).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(key, "ticket");
+        reply.send(Some(&bytes)).await.unwrap();
+    });
+    assert_eq!(got.unwrap(), bytes);
+    assert!(timeout(Duration::from_millis(50), next_data(&mut cr))
+        .await
+        .is_err());
+    let (missing, ()) = tokio::join!(b.pull_image(&source, "missing"), async {
+        let Event::ImageRequested { reply, .. } =
+            timeout(DEADLINE, next_data(&mut ar)).await.unwrap()
+        else {
+            panic!()
+        };
+        reply.send(None).await.unwrap();
+    });
+    assert!(missing.is_err());
+    a.shutdown();
+    until_count(&b, 0).await;
+    assert!(b.pull_image(&source, "ticket").await.is_err());
+    b.shutdown();
+    c.shutdown();
+}

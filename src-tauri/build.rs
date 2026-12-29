@@ -18,7 +18,7 @@ fn main() {
                 .flag("-fobjc-arc")
                 .flag("-fblocks")
                 .compile("stick_clip");
-            for framework in ["AppKit", "Carbon", "ApplicationServices"] {
+            for framework in ["AppKit", "Carbon", "ApplicationServices", "QuartzCore"] {
                 println!("cargo:rustc-link-lib=framework={framework}");
             }
         }

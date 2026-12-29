@@ -4,23 +4,44 @@
 #include <windows.h>
 #include <imm.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <wchar.h>
 #include "panel.h"
 
 enum { CLOSED, BROWSE, SEARCH };
 enum { WATCH = 1, FILTER };
-enum { PREVIOUS = 100, NEXT, UP, DOWN, CONFIRM, CANCEL, FIND };
-static const UINT keys[] = { VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_RETURN, VK_ESCAPE, 'F' };
+enum { PREVIOUS = 100, NEXT, UP, DOWN, CONFIRM, CANCEL, FIND, ADVANCE, REMOVE_CARD, PAGE_UP, PAGE_DOWN };
+static const UINT keys[] = {VK_LEFT, VK_RIGHT, VK_UP,   VK_DOWN,  VK_RETURN, VK_ESCAPE,
+                            'F',     VK_TAB,   VK_BACK, VK_PRIOR, VK_NEXT};
 static HWND panel, edit, target, input;
 static DWORD thread_id;
 static WCHAR property[64];
 static WNDPROC edit_proc;
 static HWINEVENTHOOK foreground_hook, focus_hook;
-static HFONT font;
+static HFONT font, label_font, bold_font;
+static int filter, total, offset, edge;
+static int side(void) {
+    return edge >= ST_LEFT;
+}
+static const WCHAR *labels[] = {L"全部", L"文本", L"链接", L"图片", L"颜色"};
 static int mode, registered, composing, pending, count, active, first, columns;
 static DWORD pending_since;
 static int filter_dirty, ime_enter;
-static struct { int64_t id; WCHAR preview[512]; } cards[20];
+typedef struct {
+    int64_t id;
+    int kind, width, height;
+    WCHAR preview[256], source[128], detail[320], age[32];
+    DWORD *pixels;
+    DWORD icon[32 * 32];
+    int has_icon;
+} Card;
+static Card cards[20];
+static void clear_cards(void) {
+    for (int i = 0; i < count; ++i)
+        free(cards[i].pixels);
+    SecureZeroMemory(cards, sizeof(cards));
+    count = active = first = 0;
+}
 
 static int px(int n) {
     UINT dpi = GetDpiForWindow(panel);
@@ -58,8 +79,8 @@ static void dismiss(void) {
     if (tagged(input)) RemovePropW(input, property);
     if (tagged(target)) RemovePropW(target, property);
     target = input = NULL;
-    SecureZeroMemory(cards, sizeof(cards));
-    count = active = first = 0;
+    clear_cards();
+    filter = offset = 0;
 }
 
 static int fail(const WCHAR *message) {
@@ -71,18 +92,34 @@ static int fail(const WCHAR *message) {
     return 0;
 }
 
-static void row(void *context, int64_t id, const char *preview, size_t len) {
+static void row(void *context, const StickCard *value) {
     (void)context;
     if (count == 20) return;
-    WCHAR *out = cards[count].preview;
-    // At most 511 UTF-8 bytes. Keep the truncated prefix on a character boundary.
-    if (len > 511) {
-        len = 511;
-        while (len && ((unsigned char)preview[len] & 0xc0) == 0x80) --len;
+    Card *c = &cards[count++];
+    c->id = value->id;
+    c->kind = value->kind;
+    MultiByteToWideChar(CP_UTF8, 0, value->text, -1, c->preview, 256);
+    MultiByteToWideChar(CP_UTF8, 0, value->source, -1, c->source, 128);
+    MultiByteToWideChar(CP_UTF8, 0, value->detail, -1, c->detail, 320);
+    MultiByteToWideChar(CP_UTF8, 0, value->age, -1, c->age, 32);
+    if (value->icon) {
+        c->has_icon = 1;
+        for (int i = 0; i < 32 * 32; ++i) {
+            const unsigned char *p = value->icon + i * 4;
+            c->icon[i] = RGB(p[2], p[1], p[0]);
+        }
     }
-    int chars = len ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, preview, (int)len, out, 511) : 0;
-    out[chars] = 0;
-    cards[count++].id = id;
+    if (value->pixels) {
+        c->width = value->width;
+        c->height = value->height;
+        c->pixels = malloc(c->width * c->height * sizeof(DWORD));
+        if (!c->pixels) return;
+        for (int i = 0; i < c->width * c->height; ++i) {
+            const unsigned char *p = value->pixels + i * 4;
+            int a = p[3], inv = 255 - a;
+            c->pixels[i] = RGB(inv + p[2] * a / 255, inv + p[1] * a / 255, inv + p[0] * a / 255);
+        }
+    }
 }
 
 static void refresh(void) {
@@ -90,20 +127,50 @@ static void refresh(void) {
     char query[1025];
     GetWindowTextW(edit, wide, 257);
     int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, query, sizeof(query), NULL, NULL);
-    count = active = first = 0;
-    if (!bytes || !stick_panel_query(query, bytes - 1, NULL, row)) {
+    clear_cards();
+    if (!bytes || !stick_panel_query(query, bytes - 1, filter, offset, NULL, row, &total)) {
         fail(L"读取历史记录失败。请打开 Stick 检查历史记录后重试。");
+        return;
+    }
+    if (!count && offset) {
+        offset = total ? (total - 1) / 20 * 20 : 0;
+        refresh();
         return;
     }
     InvalidateRect(panel, NULL, FALSE);
 }
-
+static void turn_page(int direction) {
+    if (pending || filter_dirty || composing) return;
+    int next = offset + direction * 20;
+    if (next < 0 || next >= total) return;
+    offset = next;
+    refresh();
+}
 static void move_selection(int delta) {
     if (!count || pending) return;
+    if (active + delta >= count && offset + 20 < total) {
+        turn_page(1);
+        return;
+    }
+    if (active + delta < 0 && offset) {
+        turn_page(-1);
+        delta = count - 1;
+    }
     active = max(0, min(count - 1, active + delta));
     first = min(first, active);
     first = max(first, active - columns + 1);
     InvalidateRect(panel, NULL, FALSE);
+}
+
+static void remove_card(void) {
+    if (!count || pending || composing || filter_dirty) return;
+    int idx = active;
+    if (!stick_panel_delete(cards[active].id)) {
+        fail(L"删除记录失败");
+        return;
+    }
+    refresh();
+    move_selection(min(idx, count - 1));
 }
 
 static int pressed(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
@@ -115,6 +182,13 @@ static int modified(void) {
 static void paste(void) {
     int64_t id = cards[active].id;
     pending = 0;
+    if (!target) {
+        if (GetForegroundWindow() == panel && !stick_panel_copy(id))
+            fail(L"无法复制该记录。");
+        else
+            dismiss();
+        return;
+    }
     if (mode == SEARCH) {
         if (GetForegroundWindow() != panel || GetFocus() != edit ||
             !tagged(target) || !tagged(input)) { dismiss(); return; }
@@ -168,7 +242,10 @@ static void confirm(void) {
 }
 
 static void start_search(void) {
-    if (mode != BROWSE || !valid_target()) { dismiss(); return; }
+    if (mode != BROWSE || (target && !valid_target())) {
+        dismiss();
+        return;
+    }
     mode = SEARCH;
     unregister_keys();
     SetWindowLongPtrW(panel, GWL_EXSTYLE, GetWindowLongPtrW(panel, GWL_EXSTYLE) & ~WS_EX_NOACTIVATE);
@@ -202,7 +279,16 @@ static int has_composition(HWND h) {
 static LRESULT CALLBACK edit_handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
     if (msg == WM_IME_STARTCOMPOSITION) composing = 1;
     if (msg == WM_KEYUP && w == VK_RETURN) ime_enter = 0;
+    if (msg == WM_KEYDOWN && w == VK_TAB && !has_composition(h)) {
+        move_selection(pressed(VK_SHIFT) ? -1 : 1);
+        return 0;
+    }
+    if (msg == WM_CHAR && w == VK_TAB) return 0;
     if (msg == WM_KEYDOWN && !has_composition(h) && !modified()) {
+        if (w == VK_PRIOR || w == VK_NEXT) {
+            turn_page(w == VK_PRIOR ? -1 : 1);
+            return 0;
+        }
         if (w == VK_RETURN || w == VK_ESCAPE || w == VK_UP || w == VK_DOWN) {
             if (!(l & (1L << 30))) {
                 if (w == VK_RETURN) { if (!ime_enter) confirm(); }
@@ -224,64 +310,249 @@ static LRESULT CALLBACK edit_handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
     return result;
 }
 
+static const COLORREF red = RGB(232, 65, 78), ink = RGB(32, 34, 39), muted = RGB(109, 112, 122);
 static RECT card_rect(int index) {
     RECT r;
     GetClientRect(panel, &r);
-    int width = (r.right - px(12)) / columns;
-    r.left = px(8) + index * width;
-    r.right = r.left + width - px(5);
-    r.top = px(44);
-    r.bottom -= px(8);
+    if (side()) {
+        int step = (r.bottom - px(131)) / columns;
+        r.left = px(16);
+        r.right -= px(16);
+        r.top = px(96) + index * step;
+        r.bottom = r.top + step - px(10);
+        return r;
+    }
+    int step = (r.right - px(22)) / columns;
+    r.left = px(16) + index * step;
+    r.right = r.left + step - px(10);
+    r.top = px(58);
+    r.bottom -= px(45);
     return r;
 }
-
+static RECT tool(int index) {
+    RECT r;
+    GetClientRect(panel, &r);
+    int step = min(px(56), max(px(40), (r.right - px(310)) / ST_TYPES));
+    int field = min(px(266), max(px(100), r.right - px(146) - step * ST_TYPES));
+    int x = px(26) + field + index * step;
+    RECT box = {x, px(15), x + step - px(5), px(45)};
+    if (index == -1) {
+        box.left = px(16);
+        box.right = box.left + field;
+    }
+    if (side() && index == -1) box.right = r.right - px(148);
+    if (side() && index >= 0 && index < ST_TYPES) {
+        int width = (r.right - px(27)) / ST_TYPES;
+        box.left = px(16) + index * width;
+        box.right = box.left + width - px(5);
+        box.top = px(54);
+        box.bottom = px(84);
+    }
+    if (index == ST_TYPES) {
+        box.left = r.right - px(49);
+        box.right = r.right - px(14);
+    }
+    return box;
+}
 static void layout(void) {
     RECT r;
     GetClientRect(panel, &r);
-    columns = max(1, min(5, (r.right - px(12)) / max(1, px(150))));
-    first = max(first, active - columns + 1);
-    if (edit) MoveWindow(edit, px(8), px(7), max(1,r.right - px(16)), px(30), TRUE);
+    columns = side() ? max(1, (r.bottom - px(131)) / max(px(154), 1))
+                     : max(1, min(6, (r.right - px(20)) / max(1, px(196))));
+    first = max(0, min(max(0, count - columns), max(first, active - columns + 1)));
+    RECT box = tool(-1);
+    if (edit)
+        MoveWindow(edit, box.left + px(6), box.top + px(3), box.right - box.left - px(12), px(24), TRUE);
+    SetWindowRgn(panel, CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, px(38), px(38)), TRUE);
 }
-
+static void rounded(HDC dc, RECT r, int radius, COLORREF fill, COLORREF border, int weight) {
+    HBRUSH brush = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, max(1, px(weight)), border);
+    HGDIOBJ ob = SelectObject(dc, brush), op = SelectObject(dc, pen);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, px(radius * 2), px(radius * 2));
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+static void line(HDC dc, RECT r, const WCHAR *str, HFONT face, COLORREF color, UINT flags) {
+    SelectObject(dc, face);
+    SetTextColor(dc, color);
+    DrawTextW(dc, str, -1, &r, flags | DT_END_ELLIPSIS | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER);
+}
+static void stroke(HDC dc, int x, int y, int x2, int y2) {
+    MoveToEx(dc, x, y, NULL);
+    LineTo(dc, x2, y2);
+}
+// Use native outlines instead of font-specific Unicode gear / return characters.
+static void toolbar_icon(HDC dc, RECT r, int settings) {
+    int x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+    HGDIOBJ oldPen = SelectObject(dc, CreatePen(PS_SOLID, max(1, px(1)), muted));
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    if (settings) {
+        int outer = px(7), inner = px(3);
+        Ellipse(dc, x - outer, y - outer, x + outer + 1, y + outer + 1);
+        Ellipse(dc, x - inner, y - inner, x + inner + 1, y + inner + 1);
+        for (int d = -1; d <= 1; d += 2) {
+            stroke(dc, x + d * outer, y, x + d * px(10), y);
+            stroke(dc, x, y + d * outer, x, y + d * px(10));
+            for (int v = -1; v <= 1; v += 2)
+                stroke(dc, x + d * px(5), y + v * px(5), x + d * px(7), y + v * px(7));
+        }
+    } else {
+        x = r.left + px(16);
+        y -= px(1);
+        Ellipse(dc, x - px(5), y - px(5), x + px(5), y + px(5));
+        stroke(dc, x + px(3), y + px(3), x + px(8), y + px(8));
+    }
+    SelectObject(dc, oldBrush);
+    DeleteObject(SelectObject(dc, oldPen));
+}
+static void hint(HDC dc, RECT *area, const WCHAR *key, const WCHAR *action) {
+    SIZE extent;
+    SelectObject(dc, label_font);
+    GetTextExtentPoint32W(dc, key, (int)wcslen(key), &extent);
+    RECT box = *area;
+    box.right = box.left + extent.cx + px(14);
+    box.top += px(7);
+    box.bottom -= px(7);
+    GetTextExtentPoint32W(dc, action, (int)wcslen(action), &extent);
+    if (box.right + px(6) + extent.cx > area->right) return;
+    rounded(dc, box, 5, RGB(236, 237, 241), RGB(236, 237, 241), 1);
+    line(dc, box, key, label_font, muted, DT_CENTER);
+    area->left = box.right + px(6);
+    line(dc, *area, action, label_font, muted, DT_LEFT);
+    area->left += extent.cx + px(18);
+}
+static void draw_pixels(HDC dc, RECT r, const DWORD *pixels, int width, int height) {
+    BITMAPINFO bi = {0};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = width;
+    bi.bmiHeader.biHeight = -height;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w * height > h * width)
+        w = max(1, h * width / height);
+    else
+        h = max(1, w * height / width);
+    SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, NULL);
+    StretchDIBits(dc, (r.left + r.right - w) / 2, (r.top + r.bottom - h) / 2, w, h, 0, 0, width, height,
+                  pixels, &bi, DIB_RGB_COLORS, SRCCOPY);
+}
+static void paint_card(HDC dc, Card *c, RECT r, int selected) {
+    RECT shadow = r;
+    OffsetRect(&shadow, 0, px(2));
+    rounded(dc, shadow, 14, RGB(240, 240, 244), RGB(240, 240, 244), 1);
+    rounded(dc, r, 14, RGB(255, 255, 255), selected ? RGB(255, 121, 131) : RGB(230, 231, 235),
+            selected ? 2 : 1);
+    InflateRect(&r, -px(12), -px(9));
+    RECT title = {r.left + px(19), r.top, r.right, r.top + px(20)};
+    RECT glyph = {r.left, r.top + px(2), r.left + px(16), r.top + px(18)};
+    title.left = r.left + px(22);
+    if (c->has_icon) {
+        draw_pixels(dc, glyph, c->icon, 32, 32);
+    } else {
+        const COLORREF icons[] = {0, RGB(111, 112, 194), RGB(54, 137, 216), RGB(12, 161, 132),
+                                  RGB(240, 142, 38)};
+        rounded(dc, glyph, 3, icons[c->kind], icons[c->kind], 1);
+        const WCHAR *marks[] = {L"", L"T", L"↗", L"▧", L"#"};
+        line(dc, glyph, marks[c->kind], label_font, RGB(255, 255, 255), DT_CENTER);
+    }
+    line(dc, title, c->source, label_font, muted, DT_LEFT);
+    RECT bottom = {r.left, r.bottom - px(17), r.right, r.bottom};
+    line(dc, bottom, labels[c->kind], label_font, muted, DT_LEFT);
+    line(dc, bottom, c->age, label_font, muted, DT_RIGHT);
+    r.top += px(26);
+    r.bottom -= px(22);
+    if (r.bottom <= r.top) return;
+    if (c->kind == ST_COLOR) {
+        unsigned long rgb = wcstoul(c->detail + 1, NULL, 16);
+        if (wcslen(c->detail) == 9) rgb >>= 8;
+        int a = wcslen(c->detail) == 9 ? wcstoul(c->detail + 7, NULL, 16) : 255;
+        COLORREF swatch = RGB(255 - a + ((rgb >> 16) & 255) * a / 255, 255 - a + ((rgb >> 8) & 255) * a / 255,
+                              255 - a + (rgb & 255) * a / 255);
+        RECT chip = r;
+        chip.bottom -= px(24);
+        rounded(dc, chip, 8, swatch, RGB(228, 229, 233), 1);
+        r.top = chip.bottom;
+        line(dc, r, c->preview, bold_font, ink, DT_LEFT);
+    } else if (c->kind == ST_IMAGE && c->pixels) {
+        draw_pixels(dc, r, c->pixels, c->width, c->height);
+    } else {
+        if (c->kind == ST_LINK) {
+            RECT domain = r;
+            domain.bottom = r.top + px(20);
+            line(dc, domain, c->detail, bold_font, ink, DT_LEFT);
+            r.top += px(22);
+        }
+        SelectObject(dc, font);
+        SetTextColor(dc, c->kind == ST_LINK ? red : ink);
+        DrawTextW(dc, c->preview, -1, &r, DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX | DT_EDITCONTROL);
+    }
+}
 static void paint(void) {
     PAINTSTRUCT ps;
-    HDC dc = BeginPaint(panel, &ps);
+    HDC screen = BeginPaint(panel, &ps);
     RECT r;
     GetClientRect(panel, &r);
-    FillRect(dc, &r, GetSysColorBrush(COLOR_BTNFACE));
-    HGDIOBJ old = SelectObject(dc, font);
+    HDC dc = CreateCompatibleDC(screen);
+    HBITMAP buffer = CreateCompatibleBitmap(screen, r.right, r.bottom);
+    HGDIOBJ old = SelectObject(dc, buffer);
+    const COLORREF gray = RGB(239, 239, 242), white = RGB(255, 255, 255);
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+    HBRUSH bg = CreateSolidBrush(RGB(250, 250, 252));
+    FillRect(dc, &r, bg);
+    DeleteObject(bg);
+    RECT box = tool(-1);
+    rounded(dc, box, 8, gray, gray, 1);
     if (mode == BROWSE) {
-        RECT search = { px(12), 0, r.right, px(42) };
-        DrawTextW(dc, L"搜索历史记录 (Ctrl+F)     ← → 选择     Enter 粘贴     Esc 取消", -1,
-                  &search, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        toolbar_icon(dc, box, 0);
+        box.left += px(31);
+        line(dc, box, L"搜索剪贴板    Ctrl F", font, muted, DT_LEFT);
     }
-    if (!count) {
-        RECT empty = { px(14), px(44), r.right, r.bottom };
-        DrawTextW(dc, L"没有匹配的记录", -1, &empty, DT_NOPREFIX);
+    for (int i = 0; i < ST_TYPES; i++) {
+        box = tool(i);
+        rounded(dc, box, 7, filter == i ? red : gray, filter == i ? red : gray, 1);
+        line(dc, box, labels[i], font, filter == i ? white : ink, DT_CENTER);
     }
-    for (int i = 0; i < columns && first + i < count; ++i) {
-        RECT card = card_rect(i);
-        int selected = first + i == active;
-        FillRect(dc, &card, GetSysColorBrush(selected ? COLOR_HIGHLIGHT : COLOR_WINDOW));
-        SetTextColor(dc, GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
-        InflateRect(&card, -px(8), -px(6));
-        DrawTextW(dc, cards[first+i].preview, -1, &card, DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX | DT_EDITCONTROL);
-    }
+    box = tool(ST_TYPES);
+    toolbar_icon(dc, box, 1);
+    box.left = tool(side() ? -1 : ST_TYPES - 1).right;
+    box.right = r.right - px(53);
+    WCHAR position[40];
+    swprintf(position, 40, L"%d / %d", count ? offset + active + 1 : 0, total);
+    line(dc, box, position, label_font, muted, DT_RIGHT);
+    if (!count)
+        line(dc, r, filter || GetWindowTextLengthW(edit) ? L"没有匹配的记录" : L"暂无剪贴记录", font, muted,
+             DT_CENTER);
+    for (int i = 0; i < columns && first + i < count; i++)
+        paint_card(dc, &cards[first + i], card_rect(i), first + i == active);
+    RECT keysBox = {px(18), r.bottom - px(39), r.right - px(12), r.bottom - px(4)};
+    hint(dc, &keysBox, mode == BROWSE && !side() ? L"Tab   ←  →" : L"Tab   ↑  ↓", L"选择");
+    hint(dc, &keysBox, L"Enter", target ? L"复制并粘贴" : L"复制");
+    if (mode == BROWSE && !side()) hint(dc, &keysBox, L"Ctrl + Backspace", L"删除");
+    hint(dc, &keysBox, L"Esc", L"关闭");
+    BitBlt(screen, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
+    DeleteObject(buffer);
+    DeleteDC(dc);
     EndPaint(panel, &ps);
 }
-
+static HFONT face(int size, int weight) {
+    return CreateFontW(-px(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+}
 static void update_font(void) {
-    HFONT replacement = CreateFontW(-px(16), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH, L"Microsoft YaHei UI");
-    if (replacement) {
-        SendMessageW(edit, WM_SETFONT, (WPARAM)replacement, TRUE);
-        if (font) DeleteObject(font);
-        font = replacement;
-    }
+    HFONT prev = font;
+    font = face(13, FW_NORMAL);
+    if (edit) SendMessageW(edit, WM_SETFONT, (WPARAM)font, TRUE);
+    if (prev) DeleteObject(prev);
+    if (label_font) DeleteObject(label_font);
+    if (bold_font) DeleteObject(bold_font);
+    label_font = face(12, FW_NORMAL);
+    bold_font = face(14, FW_SEMIBOLD);
 }
 
 static int position(void) {
@@ -289,10 +560,13 @@ static int position(void) {
     monitor.cbSize = sizeof(monitor);
     if (!GetMonitorInfoW(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST), &monitor)) return 0;
     RECT r = monitor.rcWork;
-    int w = min(px(1000), max(1, r.right - r.left - px(16)));
-    int h = min(px(132), max(1, r.bottom - r.top - px(16)));
-    return SetWindowPos(panel, HWND_TOPMOST, (r.left + r.right - w) / 2,
-        r.bottom - px(8) - h, w, h, SWP_NOACTIVATE);
+    int w = min(px(side() ? 360 : 1360), max(1, r.right - r.left - px(16)));
+    int h = min(px(side() ? 840 : 260), max(1, r.bottom - r.top - px(28)));
+    int x = edge == ST_LEFT    ? r.left + px(14)
+            : edge == ST_RIGHT ? r.right - px(14) - w
+                               : (r.left + r.right - w) / 2;
+    int y = side() ? (r.top + r.bottom - h) / 2 : edge == ST_TOP ? r.top + px(14) : r.bottom - px(14) - h;
+    return SetWindowPos(panel, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
 }
 
 static LRESULT CALLBACK panel_handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
@@ -304,7 +578,22 @@ static LRESULT CALLBACK panel_handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
         case WM_LBUTTONDBLCLK: {
             if (!mode || pending || composing) return 0;
             POINT point = { (short)LOWORD(l), (short)HIWORD(l) };
-            if (point.y < px(42) && mode == BROWSE) { start_search(); return 0; }
+            for (int t = -1; t <= ST_TYPES; ++t) {
+                RECT box = tool(t);
+                if (!PtInRect(&box, point)) continue;
+                if (t == ST_TYPES) {
+                    dismiss();
+                    stick_panel_settings();
+                } else if (t == -1) {
+                    if (mode == BROWSE) start_search();
+                } else {
+                    offset = 0;
+                    filter = t;
+                    filter_dirty = 0;
+                    refresh();
+                }
+                return 0;
+            }
             for (int i = 0; i < columns && first + i < count; ++i) {
                 RECT card = card_rect(i);
                 if (PtInRect(&card, point)) {
@@ -316,8 +605,13 @@ static LRESULT CALLBACK panel_handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
             }
             return 0;
         }
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL:
+            if (mode) move_selection(((short)HIWORD(w) > 0) == (msg == WM_MOUSEHWHEEL) ? 1 : -1);
+            return 0;
         case WM_COMMAND:
             if (mode == SEARCH && (HWND)l == edit && HIWORD(w) == EN_CHANGE) {
+                offset = 0;
                 filter_dirty = 1;
                 pending = 0;
                 SetTimer(panel, FILTER, 120, NULL);
@@ -334,7 +628,9 @@ static LRESULT CALLBACK panel_handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
             } else if (w == WATCH) {
                 if (!pressed(VK_RETURN)) ime_enter = 0;
                 if ((mode == BROWSE && !valid_target()) ||
-                    (mode == SEARCH && (GetForegroundWindow() != panel || !tagged(input) || !tagged(target)))) dismiss();
+                    (mode == SEARCH &&
+                     (GetForegroundWindow() != panel || (target && (!tagged(input) || !tagged(target))))))
+                    dismiss();
                 else if (pending) {
                     if (modified() || GetTickCount() - pending_since > 2000) pending = 0;
                     else if (!pressed(VK_RETURN)) paste();
@@ -344,7 +640,14 @@ static LRESULT CALLBACK panel_handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
         case WM_HOTKEY:
             if (mode != BROWSE) return 0;
             if (!valid_target()) { dismiss(); return 0; }
-            if (w == FIND) start_search();
+            if (w == PAGE_UP || w == PAGE_DOWN)
+                turn_page(w == PAGE_UP ? -1 : 1);
+            else if (w == REMOVE_CARD)
+                remove_card();
+            else if (w == ADVANCE)
+                move_selection(active + 1 == count && !offset && offset + count == total ? -active : 1);
+            else if (w == FIND)
+                start_search();
             else if (w == CANCEL) dismiss();
             else if (w == CONFIRM) confirm();
             else if (w >= PREVIOUS && w <= DOWN) move_selection(w == PREVIOUS || w == UP ? -1 : 1);
@@ -379,8 +682,7 @@ static int initialize(void) {
         cls.lpszClassName, L"Stick 快速粘贴", WS_POPUP | WS_CLIPCHILDREN,
         0, 0, 1, 1, NULL, NULL, module, NULL);
     if (!panel) return 0;
-    edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL,
-        0, 0, 1, 1, panel, NULL, module, NULL);
+    edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 1, 1, panel, NULL, module, NULL);
     if (!edit) return 0;
     SendMessageW(edit, EM_SETLIMITTEXT, 256, 0);
     edit_proc = (WNDPROC)SetWindowLongPtrW(edit, GWLP_WNDPROC, (LONG_PTR)edit_handler);
@@ -397,18 +699,30 @@ int stick_panel_toggle(void) {
         return 1;
     }
     if (!initialize()) return fail(L"无法创建快速粘贴窗口。请重新启动 Stick。");
+    edge = stick_panel_edge();
     target = GetForegroundWindow();
     DWORD pid = 0;
     thread_id = target ? GetWindowThreadProcessId(target, &pid) : 0;
     GUITHREADINFO info = {0};
     info.cbSize = sizeof(info);
-    if (!thread_id || !GetGUIThreadInfo(thread_id, &info) || !(input = info.hwndFocus) ||
-        (target != input && !IsChild(target, input)))
-        return fail(L"找不到当前输入框。请先点击编辑器，再打开快速粘贴。");
-    // Window properties disappear on destruction, including before HWND reuse.
-    if (!SetPropW(target, property, (HANDLE)panel) || !SetPropW(input, property, (HANDLE)panel))
-        return fail(L"无法访问编辑窗口。请确认编辑器与 Stick 使用相同权限。");
-    if (!valid_target()) { dismiss(); return 1; }
+    WCHAR cls[64] = {0};
+    if (target) GetClassNameW(target, cls, 64);
+    // A tray click can leave Explorer in the foreground. Never inject paste
+    // into the shell or an unverified target. Keep the shelf usable for copy.
+    if (!thread_id || !wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd") ||
+        !wcscmp(cls, L"NotifyIconOverflowWindow") || !GetGUIThreadInfo(thread_id, &info) ||
+        !(input = info.hwndFocus) || (target != input && !IsChild(target, input)) ||
+        !SetPropW(target, property, (HANDLE)panel) || !SetPropW(input, property, (HANDLE)panel) ||
+        !valid_target()) {
+        dismiss();
+        mode = BROWSE;
+        refresh();
+        if (!mode || !position() || !SetTimer(panel, WATCH, 35, NULL)) return fail(L"无法打开历史浮层。");
+        layout();
+        ShowWindow(panel, SW_SHOWNOACTIVATE);
+        start_search();
+        return mode != CLOSED;
+    }
     mode = BROWSE;
     SetWindowLongPtrW(panel, GWL_EXSTYLE, GetWindowLongPtrW(panel, GWL_EXSTYLE) | WS_EX_NOACTIVATE);
     foreground_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL,
@@ -418,9 +732,13 @@ int stick_panel_toggle(void) {
     if (!foreground_hook || !focus_hook || !SetTimer(panel, WATCH, 35, NULL))
         return fail(L"无法监测编辑窗口。请关闭面板后重试。");
     for (; registered < (int)(sizeof(keys)/sizeof(keys[0])); ++registered) {
-        UINT mods = MOD_NOREPEAT | (registered + PREVIOUS == FIND ? MOD_CONTROL : 0);
+        UINT mods =
+            MOD_NOREPEAT |
+            ((PREVIOUS + registered == FIND || PREVIOUS + registered == REMOVE_CARD) ? MOD_CONTROL : 0);
         if (!RegisterHotKey(panel, PREVIOUS + registered, mods, keys[registered])) {
-            static const WCHAR *names[] = { L"←", L"→", L"↑", L"↓", L"Enter", L"Esc", L"Ctrl+F" };
+            static const WCHAR *names[] = {
+                L"←",       L"→",        L"↑", L"↓", L"Enter", L"Esc", L"Ctrl+F", L"Tab", L"Ctrl+Backspace",
+                L"Page Up", L"Page Down"};
             WCHAR message[128];
             swprintf(message, 128, L"无法注册快捷键 %ls。请关闭占用该键的程序后重试。", names[registered]);
             return fail(message);

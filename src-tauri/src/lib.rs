@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     path::PathBuf,
 };
-use stick_history::{Entry, History};
+use stick_history::{Entry, History, Settings};
 use stick_net::{Event, Node};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -43,6 +43,8 @@ struct Snapshot {
     group_id: Option<String>,
     peers: Vec<Device>,
     platform: &'static str,
+    capture_images: bool,
+    settings: Settings,
 }
 #[derive(Serialize, Clone)]
 struct Device {
@@ -65,6 +67,9 @@ fn error_event(app: &AppHandle, error: impl std::fmt::Display) {
     let _ = app.emit("stick-error", message(error));
 }
 fn emit_entry(app: &AppHandle, entry: &Entry) -> Result<()> {
+    if !entry.evicted_ids.is_empty() {
+        app.emit("stick-evicted", &entry.evicted_ids)?;
+    }
     if let Some(id) = entry.pruned_through {
         app.emit("stick-pruned", id)?;
     }
@@ -108,6 +113,7 @@ impl Host {
             );
         }
         let peers = devices.into_values().collect();
+        let db = self.db.lock();
         Snapshot {
             device_name: self.name.clone(),
             group_id: s
@@ -117,15 +123,22 @@ impl Host {
                 .or_else(|| s.group.clone()),
             peers,
             platform: std::env::consts::OS,
+            capture_images: db.capture_images().unwrap_or(false),
+            settings: db.settings().unwrap_or_default(),
         }
     }
     fn publish(&self, app: &AppHandle, text: String) -> Result<()> {
+        self.publish_from(app, text, &self.name, None)
+    }
+    fn publish_from(
+        &self,
+        app: &AppHandle,
+        text: String,
+        source: &str,
+        icon: Option<&str>,
+    ) -> Result<()> {
         let mut s = self.session.lock();
-        let row = self
-            .db
-            .lock()
-            .append(&text, &self.name, None)?
-            .expect("local events always yield an entry");
+        let row = self.db.lock().local_text(&text, source, icon)?;
         emit_entry(app, &row)?;
         let key = uuid::Uuid::new_v4().to_string();
         let peers = match &s.node {
@@ -220,6 +233,38 @@ async fn handle_event(app: &AppHandle, host: &Host, event: Event) -> Result<()> 
         return Ok(());
     }
     match event {
+        Event::ImageOffered { peer, key, preview } => {
+            #[cfg(desktop)]
+            {
+                let revision = platform::images::revision();
+                let entry = {
+                    let mut db = host.db.lock();
+                    if !db.settings()?.sync_images || !db.capture_images()? {
+                        return Ok(());
+                    }
+                    let picture = stick_history::Picture::from_offer(&preview)?;
+                    db.remote_image(&picture, &peer.name, &peer.id, &key)?
+                };
+                if let Some(entry) = entry {
+                    emit_entry(app, &entry)?;
+                    platform::images::offer(app, entry.id, revision).await?;
+                }
+            }
+            #[cfg(mobile)]
+            let _ = (peer, key, preview);
+        }
+        Event::ImageRequested { key, reply } => {
+            static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            if let Ok(permit) = SLOTS.try_acquire() {
+                let bytes = host.db.lock().shared_png(&key)?;
+                tauri::async_runtime::spawn(async move {
+                    let _permit = permit;
+                    let _ = reply.send(bytes.as_deref()).await;
+                });
+            } else {
+                reply.send(None).await?;
+            }
+        }
         Event::PeersChanged => {
             {
                 let mut s = host.session.lock();
@@ -277,14 +322,37 @@ async fn handle_event(app: &AppHandle, host: &Host, event: Event) -> Result<()> 
     Ok(())
 }
 #[tauri::command]
-fn get_state(app: AppHandle, host: State<Host>) -> Result<Snapshot, String> {
+fn autostart(app: AppHandle, enabled: Option<bool>) -> Result<bool, String> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        let startup = app.autolaunch();
+        if let Some(enable) = enabled {
+            if enable {
+                startup.enable()
+            } else {
+                startup.disable()
+            }
+            .map_err(|e| e.to_string())?;
+        }
+        startup.is_enabled().map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (app, enabled);
+        Err("本平台暂不支持登录启动".into())
+    }
+}
+#[tauri::command]
+fn get_state(app: AppHandle, host: State<Host>) -> Snapshot {
     for warning in host.startup_warnings.lock().drain(..) {
         error_event(&app, warning);
     }
+    // Keep local settings and history available even when LAN startup fails.
     if let Some(e) = &host.session.lock().failure {
-        return Err(e.clone());
+        error_event(&app, e);
     }
-    Ok(host.snapshot())
+    host.snapshot()
 }
 #[tauri::command]
 async fn list_history(
@@ -292,8 +360,55 @@ async fn list_history(
     query: String,
     before: Option<i64>,
     limit: u32,
+    kind: Option<String>,
 ) -> Result<Vec<Entry>, String> {
-    host.db.lock().list(&query, before, limit).map_err(message)
+    host.db
+        .lock()
+        .filtered(&query, kind.as_deref().unwrap_or("all"), before, limit)
+        .map_err(message)
+}
+#[tauri::command]
+async fn history_count(
+    host: State<'_, Host>,
+    query: String,
+    kind: String,
+) -> Result<usize, String> {
+    host.db.lock().count(&query, &kind).map_err(message)
+}
+fn evicted(app: &AppHandle, ids: Vec<i64>) -> Result<()> {
+    if !ids.is_empty() {
+        app.emit("stick-evicted", ids)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn preview_settings(host: State<Host>, settings: Settings) -> Result<usize, String> {
+    host.db.lock().preview_retention(settings).map_err(message)
+}
+#[tauri::command]
+fn save_settings(
+    app: AppHandle,
+    host: State<Host>,
+    settings: Settings,
+    confirmed: usize,
+) -> Result<(), String> {
+    let ids = host
+        .db
+        .lock()
+        .save_settings(settings, confirmed)
+        .map_err(message)?;
+    evicted(&app, ids).map_err(message)?;
+    app.emit("stick-state", host.snapshot()).map_err(message)
+}
+
+#[tauri::command]
+fn set_capture_images(app: AppHandle, host: State<Host>, enabled: bool) -> Result<(), String> {
+    host.db
+        .lock()
+        .set_capture_images(enabled)
+        .map_err(message)?;
+    app.emit("stick-state", host.snapshot()).map_err(message)
 }
 #[tauri::command]
 async fn delete_entry(host: State<'_, Host>, id: i64) -> Result<(), String> {
@@ -305,6 +420,26 @@ async fn send_text(app: AppHandle, host: State<'_, Host>, text: String) -> Resul
 }
 #[tauri::command]
 async fn copy_entry(app: AppHandle, host: State<'_, Host>, id: i64) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        let remote = host.db.lock().image_source(id).map_err(message)?;
+        if remote.is_some() {
+            let revision = platform::images::revision();
+            platform::images::fetch(&app, id)
+                .await
+                .map_err(|e| format!("复制失败，{e}"))?;
+            return platform::images::offer(&app, id, revision)
+                .await
+                .map_err(message);
+        }
+    }
+    let picture = host.db.lock().picture(id).map_err(message)?;
+    if let Some(picture) = picture {
+        platform::write_picture(&app, picture)
+            .await
+            .map_err(message)?;
+        return Ok(());
+    }
     let text = host.db.lock().get(id).map_err(message)?;
     platform::write(&app, text.clone()).await.map_err(message)?;
     host.publish(&app, text).map_err(message)
@@ -312,8 +447,19 @@ async fn copy_entry(app: AppHandle, host: State<'_, Host>, id: i64) -> Result<()
 #[tauri::command]
 async fn import_clipboard(app: AppHandle, host: State<'_, Host>) -> Result<(), String> {
     use tauri_plugin_clipboard_manager::ClipboardExt;
-    let text = app.clipboard().read_text().map_err(message)?;
-    host.publish(&app, text).map_err(message)
+    match app.clipboard().read_text() {
+        Ok(text) if !text.is_empty() => host.publish(&app, text).map_err(message),
+        #[cfg(desktop)]
+        _ => {
+            let image = app
+                .clipboard()
+                .read_image()
+                .map_err(|_| "剪贴板中没有可导入的文本或图片")?;
+            platform::save_picture(&app, &host.name, None, image, false).map_err(message)
+        }
+        #[cfg(mobile)]
+        other => host.publish(&app, other.map_err(message)?).map_err(message),
+    }
 }
 #[tauri::command]
 async fn create_invite(app: AppHandle, host: State<'_, Host>) -> Result<String, String> {
@@ -340,6 +486,7 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let builder = builder
+        .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             tray::show(app)
         }))
@@ -348,7 +495,12 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(tauri::generate_handler![
             get_state,
+            autostart,
             list_history,
+            history_count,
+            set_capture_images,
+            preview_settings,
+            save_settings,
             delete_entry,
             send_text,
             copy_entry,
@@ -357,6 +509,8 @@ pub fn run() {
             join_group
         ])
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let dir = app.path().app_local_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             #[cfg(unix)]
@@ -388,6 +542,16 @@ pub fn run() {
                     failure: None,
                 }),
             });
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    let expired = handle.state::<Host>().db.lock().expire();
+                    if let Err(e) = expired.and_then(|ids| evicted(&handle, ids)) {
+                        error_event(&handle, e);
+                    }
+                }
+            });
             if let Err(e) = platform::install(app.handle()) {
                 app.state::<Host>()
                     .startup_warnings
@@ -396,6 +560,14 @@ pub fn run() {
             }
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             if let Err(e) = tray::install(app.handle()) {
+                // Do not leave a background-only process without an entry point.
+                #[cfg(target_os = "windows")]
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.set_skip_taskbar(false);
+                }
+                #[cfg(target_os = "macos")]
+                app.set_activation_policy(tauri::ActivationPolicy::Regular);
+                tray::show(app.handle());
                 app.state::<Host>()
                     .startup_warnings
                     .lock()

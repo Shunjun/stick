@@ -7,6 +7,8 @@ The host starts a node with `Node::start(identity_path: PathBuf, device_name: St
 - `node.group_id() -> Option<String>` and `node.peers() -> Vec<Peer>` provide snapshots. Peer has public String fields id and name. All listed peers are online.
 - `node.send_text(event_id: String, text: String) -> Result<Vec<String>>` returns the peer IDs online at submission. Use a fresh, globally unique event ID of at most 64 ASCII bytes for each copy.
 - Event variants: `PeersChanged`, `Received { peer: Peer, event_id: String, text: String, receipt: Receipt }`, `Delivered { peer_id: String, event_id: String }`. Call `receipt.ack()` after committing the event or establishing that a duplicate was already committed. Dropping the receipt skips confirmation.
+- Desktop peers advertise image support with a reserved ACK ID (`stick:cap:image-pull:1`). The sender calls `node.offer_image(key, preview)` with a fresh random ticket and at most 192 KiB of preview data. This produces `ImageOffered { peer, key, preview }`. Unsupported peers continue to receive text.
+- A reader calls `node.pull_image(source_id, key).await`. The source receives `ImageRequested { key, reply }` and calls `reply.send(bytes_or_none).await`. The reply uses only the requesting connection. Each connection permits two in-flight pulls of at most 8 MiB each, split into 128 KiB chunks. A disconnect cancels outstanding requests. Tickets are available to all online recipients of the preview. Recipients can read the original before a user pastes.
 - `node.shutdown()` stops the network. All operations use anyhow::Result where indicated.
 
 ## Threat model and protocol
