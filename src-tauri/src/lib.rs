@@ -496,6 +496,12 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_state,
             autostart,
+            #[cfg(target_os = "macos")]
+            platform::panel::paste_access,
+            #[cfg(target_os = "macos")]
+            platform::panel::open_paste_settings,
+            #[cfg(target_os = "macos")]
+            platform::panel::paste_guide_window,
             list_history,
             history_count,
             set_capture_images,

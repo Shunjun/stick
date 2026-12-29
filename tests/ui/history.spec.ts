@@ -8,6 +8,11 @@ declare global {
       resolvePage?: (entries: Entry[]) => void;
       copied: number[];
       autostart: boolean;
+      access: "missing" | "pending" | "ready";
+      openFails: boolean;
+      accessChecks: number;
+      settingsOpened: number;
+      guideWindows: boolean[];
       saved?: { limit: number; edge: string };
       deleted: number[];
       requests: { query: string; before: number | null; kind: string }[];
@@ -29,6 +34,11 @@ test.beforeEach(async ({ page }) => {
     const fixture: Window["fixture"] = {
       copied: [],
       autostart: false,
+      access: "ready",
+      openFails: false,
+      accessChecks: 0,
+      settingsOpened: 0,
+      guideWindows: [],
       deleted: [],
       requests: [],
       emit(name, payload) {
@@ -39,6 +49,12 @@ test.beforeEach(async ({ page }) => {
     };
     window.fixture = fixture;
     Object.assign(window, {
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+        unregisterListener(event: string, id: number) {
+          if (names.get(event) === id) names.delete(event);
+          callbacks.delete(id);
+        },
+      },
       __TAURI_INTERNALS__: {
         transformCallback(fn: (event: unknown) => void) {
           const id = callbacks.size + 1;
@@ -50,6 +66,7 @@ test.beforeEach(async ({ page }) => {
           args: {
             event: string;
             enabled?: boolean;
+            visible: boolean;
             settings: { limit: number; edge: string };
             confirmed: number;
             handler: number;
@@ -63,6 +80,8 @@ test.beforeEach(async ({ page }) => {
             case "plugin:event|listen":
               names.set(args.event, args.handler);
               return args.handler;
+            case "plugin:event|unlisten":
+              return;
             case "get_state":
               return {
                 deviceName: "测试机",
@@ -73,6 +92,16 @@ test.beforeEach(async ({ page }) => {
             case "autostart":
               if (args?.enabled !== undefined) fixture.autostart = args.enabled;
               return fixture.autostart;
+            case "paste_access":
+              fixture.accessChecks++;
+              return fixture.access;
+            case "paste_guide_window":
+              fixture.guideWindows.push(args.visible);
+              return true;
+            case "open_paste_settings":
+              fixture.settingsOpened++;
+              if (fixture.openFails) throw Error("Cannot open System Settings");
+              return;
             case "preview_settings":
               return args.settings.limit === 25 ? 3 : 0;
             case "save_settings":
@@ -441,4 +470,84 @@ test("小尺寸偏好设置在桌面保持左右分栏，常用选项不需要�
       }
     }
   }
+});
+
+async function openMac(page: Page, access: "missing" | "pending" | "ready") {
+  await expect(page.getByRole("button", { name: "快速粘贴", exact: true })).toBeEnabled();
+  await page.evaluate(value => {
+    window.fixture.access = value;
+    window.fixture.emit("stick-state", {
+      deviceName: "Mac",
+      groupId: null,
+      peers: [],
+      platform: "macos",
+    });
+  }, access);
+}
+
+test("首次未授权先说明用途，点击后打开系统设置并自动识别授权，不重放粘贴", async ({ page }) => {
+  await page.setViewportSize({ width: 550, height: 330 });
+  await openMac(page, "missing");
+  const guide = page.getByRole("dialog", { name: "开启自动粘贴" });
+  await expect(guide).toBeVisible();
+  await expect(guide).toContainText("辅助功能");
+  expect(await page.evaluate(() => window.fixture.settingsOpened)).toBe(0);
+  expect(await page.evaluate(() => window.fixture.guideWindows)).toEqual([true]);
+  await guide.getByRole("button", { name: "打开系统设置" }).click();
+  await expect(guide).toContainText("等待授权");
+  await page.evaluate(() => { window.fixture.access = "ready"; });
+  await expect(guide).toContainText("已开启自动粘贴");
+  await guide.getByRole("button", { name: "完成" }).click();
+  await expect(guide).not.toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.fixture.guideWindows)).toEqual([true, false]);
+  expect(await page.evaluate(() => window.fixture.settingsOpened)).toBe(1);
+  expect(await page.evaluate(() => window.fixture.copied)).toEqual([]);
+});
+
+test("跳过后重启不再弹窗，仍可在通用里授权，跳转失败保留手动路径", async ({ page }) => {
+  await openMac(page, "missing");
+  await page.getByRole("button", { name: "稍后再说" }).click();
+  await page.reload();
+  await openMac(page, "missing");
+  const button = page.getByRole("button", { name: "开启辅助功能" });
+  await expect(button).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.evaluate(() => { window.fixture.openFails = true; });
+  await button.click();
+  const guide = page.getByRole("dialog");
+  await expect(guide.getByRole("alert")).toContainText("隐私与安全性");
+  await page.evaluate(() => { window.fixture.openFails = false; window.fixture.access = "pending"; });
+  await guide.getByRole("button", { name: "打开系统设置" }).click();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(guide).toContainText("重新启动 Stick");
+  await page.keyboard.press("Escape");
+  await expect(guide).not.toBeVisible();
+  expect(await page.evaluate(() => window.fixture.guideWindows)).toEqual([]);
+});
+
+test("已授权不打扰，撤销后重新聚焦会刷新，Windows 不请求辅助功能", async ({ page }) => {
+  await openMac(page, "ready");
+  await expect(page.getByText("辅助功能已授权")).toBeVisible();
+  await page.evaluate(() => {
+    window.fixture.access = "missing";
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(page.getByRole("button", { name: "开启辅助功能" })).toBeVisible();
+  expect(await page.evaluate(() => window.fixture.guideWindows)).toEqual([]);
+  await page.reload();
+  await expect(page.getByRole("button", { name: "快速粘贴", exact: true })).toBeEnabled();
+  await page.evaluate(() => window.fixture.emit("stick-state", { platform: "windows", peers: [] }));
+  await expect(page.getByRole("switch", { name: /登录时自动启动/ })).toBeEnabled();
+  expect(await page.evaluate(() => window.fixture.accessChecks)).toBe(0);
+});
+
+test("关闭 Mac 窗口也会结束引导，重新打开设置时不保留遮罩", async ({ page }) => {
+  await openMac(page, "missing");
+  await page.getByRole("button", { name: "打开系统设置" }).click();
+  await expect(page.getByRole("dialog")).toContainText("等待授权");
+  await page.evaluate(() => window.fixture.emit("stick-preferences-hidden", null));
+  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByRole("button", { name: "开启辅助功能" })).toBeVisible();
+  expect(await page.evaluate(() => window.fixture.guideWindows)).toEqual([true]);
 });

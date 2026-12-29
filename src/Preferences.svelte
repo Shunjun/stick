@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { untrack } from "svelte";
+  import PasteAccess from "./PasteAccess.svelte";
   import { edges, type Preferences, type Category } from "./preferences";
   let {
     saved,
@@ -159,9 +160,10 @@
         <span class="field-name">呼出历史</span>
         <div>
           <span class="keys">{@render keys([mod, shift, "V"])}</span>
-          <p class="help">左键点击图标打开历史，右键显示菜单。</p>
+          {#if !mac}<p class="help">左键点击图标打开历史，右键显示菜单。</p>{/if}
         </div>
       </div>
+      {#if mac}<PasteAccess />{/if}
     {:else}
       <p class="help indent">点击「快速粘贴」可查看和搜索历史记录。</p>
     {/if}

@@ -6,6 +6,49 @@ use tauri::{Emitter, Manager};
 
 extern "C" {
     fn stick_panel_toggle() -> i32;
+    #[cfg(target_os = "macos")]
+    fn stick_paste_access() -> i32;
+    #[cfg(target_os = "macos")]
+    fn stick_open_paste_settings() -> i32;
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub(crate) fn paste_access() -> &'static str {
+    match unsafe { stick_paste_access() } {
+        2 => "ready",
+        1 => "pending",
+        _ => "missing",
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub(crate) fn open_paste_settings() -> Result<(), &'static str> {
+    if unsafe { stick_open_paste_settings() } == 0 {
+        return Err("无法打开辅助功能设置");
+    }
+    Ok(())
+}
+
+// The menu bar app normally starts with a hidden window. Only hide it again
+// when the introduction itself brought it up.
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub(crate) fn paste_guide_window(
+    window: tauri::WebviewWindow,
+    visible: bool,
+) -> Result<bool, String> {
+    if !visible {
+        window.hide().map_err(crate::message)?;
+        return Ok(false);
+    }
+    if window.is_visible().map_err(crate::message)? {
+        return Ok(false);
+    }
+    window.show().map_err(crate::message)?;
+    window.set_focus().map_err(crate::message)?;
+    Ok(true)
 }
 
 pub(crate) fn toggle(app: &AppHandle) {

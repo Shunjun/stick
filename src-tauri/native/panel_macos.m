@@ -5,6 +5,24 @@
 #import "panel.h"
 #import "panel_macos_focus.h"
 
+// Checking must never prompt. macOS can grant AX trust before this process
+// can actually post keyboard events.
+enum { StickMissingAX, StickWaitingForEvents, StickPasteReady };
+int stick_paste_access(void) {
+    if (!AXIsProcessTrusted()) return StickMissingAX;
+    return CGPreflightPostEventAccess() ? StickPasteReady : StickWaitingForEvents;
+}
+
+int stick_open_paste_settings(void) {
+    // Only register Stick in the privacy list after an explicit user action.
+    if (!AXIsProcessTrusted()) {
+        NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
+        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+    }
+    NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+    return [NSWorkspace.sharedWorkspace openURL:url];
+}
+
 @interface StickAXFocus : NSObject
 @property (strong) id input, window;
 @property BOOL foreign, blocked, windowOnly;
@@ -588,7 +606,7 @@ static void stickRow(void *context, const StickCard *value) {
 
 - (void)offerCopy:(int64_t)item {
     if (![self sameApplication]) { [self dismiss]; return; }
-    BOOL denied = !AXIsProcessTrusted() || !CGPreflightPostEventAccess();
+    BOOL denied = stick_paste_access() != StickPasteReady;
     [self dismiss];
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"未能确认安全的粘贴位置";
@@ -597,8 +615,12 @@ static void stickRow(void *context, const StickCard *value) {
         @"可将所选记录复制到本机，然后在需要的位置按 ⌘V。";
     [alert addButtonWithTitle:@"取消"];
     [alert addButtonWithTitle:@"复制所选记录"];
+    if (denied) [alert addButtonWithTitle:@"打开系统设置"];
     [alert.window setLevel:NSFloatingWindowLevel];
-    if ([alert runModal] == NSAlertSecondButtonReturn && !stick_panel_copy(item))
+    NSModalResponse response = [alert runModal];
+    if (response == NSAlertThirdButtonReturn && denied && !stick_open_paste_settings())
+        [self fail:@"请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Stick。"];
+    if (response == NSAlertSecondButtonReturn && !stick_panel_copy(item))
         [self fail:@"复制失败，请重新选择记录再试。"];
 }
 
@@ -629,7 +651,7 @@ static void stickRow(void *context, const StickCard *value) {
     BOOL copied = valid && stick_panel_copy(item);
     BOOL delivered = NO;
     if (copied && [self decision] == StickVerified && [self sameApplication] &&
-        AXIsProcessTrusted() && CGPreflightPostEventAccess() && !IsSecureEventInputEnabled()) {
+        stick_paste_access() == StickPasteReady && !IsSecureEventInputEnabled()) {
         CGEventPostToPid(pid, down);
         CGEventPostToPid(pid, up);
         delivered = YES;
@@ -648,7 +670,7 @@ static void stickRow(void *context, const StickCard *value) {
     _searched = YES;
     _panel.allowsSearchFocus = YES;
     _hint.stringValue =
-        _copyOnly ? @"↑ ↓  选择      ↵  复制      Esc  关闭" : @"↑ ↓  选择      ↵  粘贴      Esc  关闭";
+        _copyOnly ? @"↵  复制      ⌘V  手动粘贴      Esc  关闭" : @"↑ ↓  选择      ↵  粘贴      Esc  关闭";
     _searchButton.hidden = YES;
     _search.hidden = NO;
     [_panel makeKeyWindow];
@@ -730,7 +752,8 @@ static void stickRow(void *context, const StickCard *value) {
     if (_target) { [self dismiss]; return YES; }
     _target = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (!_target) _target = NSRunningApplication.currentApplication;
-    _copyOnly = _target.processIdentifier == NSRunningApplication.currentApplication.processIdentifier;
+    _copyOnly = _target.processIdentifier == NSRunningApplication.currentApplication.processIdentifier ||
+        stick_paste_access() != StickPasteReady;
     _axApp = CFBridgingRelease(AXUIElementCreateApplication(_target.processIdentifier));
     _axSystem = CFBridgingRelease(AXUIElementCreateSystemWide());
     // Set per-application timeout only. Setting it on the system-wide element
@@ -753,7 +776,7 @@ static void stickRow(void *context, const StickCard *value) {
     _filter = _offset = 0;
     [self layoutShelf:width];
     _hint.stringValue =
-        _copyOnly ? @"↑ ↓  选择      ↵  复制      Esc  关闭"
+        _copyOnly ? @"↵  复制      ⌘V  手动粘贴      Esc  关闭"
         : side    ? @"↑ ↓  选择      ↵  粘贴      Esc  关闭"
                : @"Tab  /  ←  →   选择        ↵   复制并粘贴        ⌘ ⌫   删除        Esc   关闭";
     _search.hidden = YES;

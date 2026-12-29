@@ -50,6 +50,8 @@ pub fn install(app: &AppHandle) -> Result<()> {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if hide.hide().is_ok() {
                     api.prevent_close();
+                    #[cfg(target_os = "macos")]
+                    let _ = tauri::Emitter::emit(&hide, "stick-preferences-hidden", ());
                 }
             }
         });

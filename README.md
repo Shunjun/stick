@@ -46,7 +46,13 @@ Linux 应用内浮层可用方向键移动选择，回车或双击卡片复制�
 | 浏览时删除所选记录 | Ctrl+Backspace | ⌘⌫ |
 | 关闭 | Esc | Esc |
 
-macOS 如提示权限，请在“系统设置 → 隐私与安全性 → 辅助功能”允许 Stick。快捷键冲突时可用托盘菜单，或释放快捷键后重启 Stick。
+### 自动粘贴权限
+
+- **macOS**　首次启动时，如果缺少权限，Stick 会说明自动粘贴的用途。点击“打开系统设置”，在“隐私与安全性 → 辅助功能”开启 Stick。列表中没有 Stick 时，点按“＋”添加应用。引导会自动检查授权状态，返回 Stick 时也会重新检查。若系统仍未允许发送粘贴键，请退出并重新打开 Stick。
+- **稍后再说**　跳过后不会在下次启动时重复弹窗，可以从“设置 → 通用 → 自动粘贴”再次开启。未授权时，回车或双击只复制所选记录，再按 ⌘V 手动粘贴。授权后请重新选择记录，Stick 不会补发上次的粘贴操作。
+- **Windows**　普通应用无需预先授权。目标窗口的权限更高时（例如以管理员身份运行），Windows 可能阻止 Stick 发送按键。浮层提示权限受限时，按回车复制，回到目标窗口按 Ctrl+V。
+
+快捷键冲突时可用托盘菜单，或释放快捷键后重启 Stick。
 
 ## 跨设备粘贴图片
 
@@ -155,7 +161,7 @@ cargo build --locked --manifest-path src-tauri/Cargo.toml --features custom-prot
 python3 src-tauri/native/tests/linux_e2e.py src-tauri/target/debug/stick --images
 ```
 
-加上 `--images` 需要 Python 的 PyGObject、GTK 3 和 GdkPixbuf。测试暂停源设备模拟慢连接，并验证再次粘贴、切换剪贴板、断线和本地缓存。Windows 测试 `native/tests/windows_panel.c` 和 `native/tests/windows_offer.c` 分别与对应的 `panel_windows.c` 和 `windows.c` 编译。请在隔离桌面运行，因为后者会接管剪贴板。
+加上 `--images` 需要 Python 的 PyGObject、GTK 3 和 GdkPixbuf。测试暂停源设备模拟慢连接，并验证再次粘贴、切换剪贴板、断线和本地缓存。Windows 测试 `native/tests/windows_panel.c` 和 `native/tests/windows_offer.c` 分别与对应的 `panel_windows.c` 和 `windows.c` 编译。`native/tests/windows_restricted.c` 单独编译，链接 user32、gdi32 和 imm32，模拟目标窗口拒绝访问与权限恢复。请在隔离桌面运行，部分测试会接管剪贴板。
 
 | 验收环境 | 操作 | 预期 |
 | --- | --- | --- |

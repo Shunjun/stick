@@ -14,6 +14,7 @@ enum { PREVIOUS = 100, NEXT, UP, DOWN, CONFIRM, CANCEL, FIND, ADVANCE, REMOVE_CA
 static const UINT keys[] = {VK_LEFT, VK_RIGHT, VK_UP,   VK_DOWN,  VK_RETURN, VK_ESCAPE,
                             'F',     VK_TAB,   VK_BACK, VK_PRIOR, VK_NEXT};
 static HWND panel, edit, target, input;
+static int access_denied;
 static DWORD thread_id;
 static WCHAR property[64];
 static WNDPROC edit_proc;
@@ -66,6 +67,7 @@ static void unregister_keys(void) {
 
 static void dismiss(void) {
     mode = CLOSED;
+    access_denied = 0;
     pending = composing = filter_dirty = ime_enter = 0;
     unregister_keys();
     if (foreground_hook) UnhookWinEvent(foreground_hook);
@@ -221,7 +223,7 @@ static void paste(void) {
     if (sent != 4) {
         // Only release keys that the accepted prefix pressed.
         if (sent > 0) SendInput(sent == 2 ? 2 : 1, events + (sent == 2 ? 2 : 3), sizeof(INPUT));
-        fail(L"Windows 未能发送粘贴键。请确认编辑器与 Stick 权限相同，或使用 Ctrl+V 手动粘贴。");
+        fail(L"内容已复制，但 Windows 未能发送粘贴键。若目标应用以管理员身份运行，可能会限制自动粘贴。请返回输入框按 Ctrl+V。");
     } else dismiss();
 }
 
@@ -530,10 +532,14 @@ static void paint(void) {
     for (int i = 0; i < columns && first + i < count; i++)
         paint_card(dc, &cards[first + i], card_rect(i), first + i == active);
     RECT keysBox = {px(18), r.bottom - px(39), r.right - px(12), r.bottom - px(4)};
-    hint(dc, &keysBox, mode == BROWSE && !side() ? L"Tab   ←  →" : L"Tab   ↑  ↓", L"选择");
-    hint(dc, &keysBox, L"Enter", target ? L"复制并粘贴" : L"复制");
-    if (mode == BROWSE && !side()) hint(dc, &keysBox, L"Ctrl + Backspace", L"删除");
-    hint(dc, &keysBox, L"Esc", L"关闭");
+    if (access_denied) {
+        line(dc, keysBox, L"目标窗口权限受限 · 回车复制，返回后按 Ctrl+V", label_font, muted, DT_LEFT);
+    } else {
+        hint(dc, &keysBox, mode == BROWSE && !side() ? L"Tab   ←  →" : L"Tab   ↑  ↓", L"选择");
+        hint(dc, &keysBox, L"Enter", target ? L"复制并粘贴" : L"复制");
+        if (mode == BROWSE && !side()) hint(dc, &keysBox, L"Ctrl + Backspace", L"删除");
+        hint(dc, &keysBox, L"Esc", L"关闭");
+    }
     BitBlt(screen, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
     DeleteObject(buffer);
@@ -709,12 +715,25 @@ int stick_panel_toggle(void) {
     if (target) GetClassNameW(target, cls, 64);
     // A tray click can leave Explorer in the foreground. Never inject paste
     // into the shell or an unverified target. Keep the shelf usable for copy.
-    if (!thread_id || !wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd") ||
-        !wcscmp(cls, L"NotifyIconOverflowWindow") || !GetGUIThreadInfo(thread_id, &info) ||
-        !(input = info.hwndFocus) || (target != input && !IsChild(target, input)) ||
-        !SetPropW(target, property, (HANDLE)panel) || !SetPropW(input, property, (HANDLE)panel) ||
-        !valid_target()) {
+    int candidate = thread_id && wcscmp(cls, L"Shell_TrayWnd") && wcscmp(cls, L"Shell_SecondaryTrayWnd") &&
+                    wcscmp(cls, L"NotifyIconOverflowWindow");
+    int denied = 0;
+    if (candidate && !GetGUIThreadInfo(thread_id, &info)) {
+        denied = GetLastError() == ERROR_ACCESS_DENIED;
+        candidate = 0;
+    }
+    input = info.hwndFocus;
+    int usable = candidate && input && (target == input || IsChild(target, input));
+    // SetPropW reports ERROR_ACCESS_DENIED for a higher-integrity window.
+    // Read it before cleanup. SendInput alone cannot tell us why it failed.
+    if (usable && (!SetPropW(target, property, (HANDLE)panel) ||
+                   !SetPropW(input, property, (HANDLE)panel))) {
+        denied = GetLastError() == ERROR_ACCESS_DENIED;
+        usable = 0;
+    }
+    if (!usable || !valid_target()) {
         dismiss();
+        access_denied = denied;
         mode = BROWSE;
         refresh();
         if (!mode || !position() || !SetTimer(panel, WATCH, 35, NULL)) return fail(L"无法打开历史浮层。");
