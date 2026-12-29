@@ -9,7 +9,12 @@
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "typecheck": "npm run check",
     "tauri": "tauri",
-    "test:ui": "playwright test"
+    "test:ui": "playwright test",
+    "test:release": "node --test scripts/release.test.mjs",
+    "version": "node scripts/release.mjs sync",
+    "package:windows": "tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis,msi -- --locked",
+    "package:macos": "tauri build --ci --target universal-apple-darwin --bundles app,dmg -- --locked",
+    "package:linux": "tauri build --ci --target x86_64-unknown-linux-gnu --bundles deb -- --locked"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

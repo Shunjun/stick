@@ -2,6 +2,8 @@
 name = "stick"
 version = "0.1.0"
 edition = "2021"
+description = "Share clipboard history and images across devices on your local network"
+authors = ["Stick contributors"]
 
 [lib]
 name = "stick_lib"
