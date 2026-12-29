@@ -2,6 +2,18 @@
 
 Stick 在同一局域网内同步剪贴板。桌面端自动识别文本、链接、颜色和图片，图片先同步预览，粘贴时按需获取原图。iPhone 和 Android 在前台接收文本，用户可通过“导入”或系统分享菜单主动发送文本。所有端都能搜索、复制与删除本机历史。
 
+## 下载安装包
+
+从 [最新 Release](https://github.com/Shunjun/stick/releases/latest) 选择对应系统，或者直接下载下表中的文件。
+
+| 系统 | 安装包 |
+| --- | --- |
+| Windows x64 | [EXE 安装向导（推荐）](https://github.com/Shunjun/stick/releases/latest/download/Stick-Windows-x64-Setup.exe) · [MSI](https://github.com/Shunjun/stick/releases/latest/download/Stick-Windows-x64.msi) |
+| macOS 11 及以上 | [通用 DMG，支持 Apple 芯片与 Intel](https://github.com/Shunjun/stick/releases/latest/download/Stick-macOS-universal.dmg) |
+| Debian / Ubuntu amd64 | [DEB 安装包](https://github.com/Shunjun/stick/releases/latest/download/Stick-Linux-amd64.deb) |
+
+每个版本附带 [SHA-256 校验文件](https://github.com/Shunjun/stick/releases/latest/download/SHA256SUMS.txt)。Windows 安装包没有发布者签名。macOS 应用使用临时签名，未经 Apple 公证，首次打开可能被拦截。确认来源可信后，可参照 [Apple 的说明](https://support.apple.com/zh-cn/102445) 操作。
+
 ## 剪贴板和快速粘贴
 
 Windows 和 macOS 启动时默认仅显示系统托盘或菜单栏图标。左键点击打开历史浮层，右键菜单提供“快速粘贴”“设置”和“退出 Stick”。关闭设置窗口后继续在后台运行。点击浮层齿轮，或使用 Ctrl+Alt+Shift+V（macOS 为 ⌘⌥⇧V）打开设置。
@@ -61,12 +73,36 @@ macOS 如提示权限，请在“系统设置 → 隐私与安全性 → 辅助�
 ```sh
 npm ci
 npm run check
+npx playwright install chromium
 npm run test:ui
 npm run build
 npm run tauri -- dev
 ```
 
-运行 `npm run tauri -- build` 生成当前桌面系统的发行包，默认位置为 `src-tauri/target/release/bundle/`。系统防火墙需要允许 Stick 在受信任的局域网内监听 TCP 和发现服务。mDNS 使用 UDP 5353，设备间 TCP 端口由系统分配。iOS 和支持局域网隐私设置的 macOS 首次运行时需允许“本地网络”。Linux 回退实现使用 GTK 的剪贴板所有权变更通知，建议在 X11 会话中验证；Wayland 下须按合成器实际提供的剪贴板权限验收。
+`npm run build` 通过 Vite 把根目录的 `index.html` 和前端资源编译到 `dist/`。要生成桌面安装包，在对应系统运行以下命令。Tauri 会自动构建并嵌入前端，安装包位于 `src-tauri/target/<目标平台>/release/bundle/`。
+
+| 构建系统 | 命令 | 目标平台 |
+| --- | --- | --- |
+| Windows | `npm run package:windows` | `x86_64-pc-windows-msvc` |
+| macOS | 首次运行 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`，然后运行 `npm run package:macos` | `universal-apple-darwin` |
+| Linux | `npm run package:linux` | `x86_64-unknown-linux-gnu` |
+
+系统防火墙需要允许 Stick 在受信任的局域网内监听 TCP 和发现服务。mDNS 使用 UDP 5353，设备间 TCP 端口由系统分配。iOS 和支持局域网隐私设置的 macOS 首次运行时需允许“本地网络”。Linux 回退实现使用 GTK 的剪贴板所有权变更通知，建议在 X11 会话中验证；Wayland 下须按合成器实际提供的剪贴板权限验收。
+
+### 桌面版自动发布
+
+[Desktop 工作流](https://github.com/Shunjun/stick/actions/workflows/desktop.yml) 在推送分支或提交 PR 时执行检查。推送 `release/*` 分支，或在 Actions 页面手动运行工作流并保持 `publish` 关闭，可以试打包。三个系统的测试安装包在该次运行的 Artifacts 中保留 7 天。
+
+要发布下一版，在干净的默认分支上执行以下命令。将 `patch` 换成 `minor` 或 `major` 可以升次版本或主版本。
+
+```sh
+npm version patch
+git push --atomic origin HEAD --follow-tags
+```
+
+`npm version` 会同步 npm、Tauri 和 Rust 应用版本，创建提交和 `vX.Y.Z` 标签。推送标签后，工作流会核对版本、运行测试、分别打包并验证安装包。四个文件齐全后，工作流生成 SHA-256 校验文件并自动发布 GitHub Release。已发布的版本不会被覆盖。
+
+也可以在默认分支提交新版本号后，通过 Actions 手动运行并勾选 `publish`。这种方式会在构建成功后创建版本标签，适合还没有推送标签的新版本。
 
 ### Android
 

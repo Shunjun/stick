@@ -81,7 +81,8 @@ jobs:
             os: macos-latest
             target: universal-apple-darwin
           - platform: linux
-            os: ubuntu-24.04
+            # Build against an older glibc so the DEB also runs on Debian 12.
+            os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     defaults:
@@ -103,7 +104,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-            librsvg2-dev libssl-dev libxdo-dev patchelf
+            librsvg2-dev libssl-dev libxdo-dev patchelf xvfb xauth x11-utils dbus-x11
       - name: Install both macOS targets
         if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -139,6 +140,8 @@ jobs:
           dpkg-deb --info installers/*.deb
           test "$(dpkg-deb -f installers/*.deb Architecture)" = amd64
           test "$(dpkg-deb -f installers/*.deb Version)" = "$(node -p "require('./package.json').version")"
+          dpkg-deb -x installers/*.deb "$RUNNER_TEMP/deb"
+          xvfb-run -a dbus-run-session -- bash -e scripts/smoke-linux.sh "$RUNNER_TEMP/deb/usr/bin/stick"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installers-${{ matrix.platform }}
