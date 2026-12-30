@@ -126,7 +126,7 @@
     <p>回到输入框，按 ⌘⇧V 打开历史，选中记录后按回车即可粘贴。</p>
     <div class="actions"><button class="primary" onclick={() => dialog.close()}>完成</button></div>
   {:else}
-    <p>Stick 需要「辅助功能」权限来确认输入位置，并将选中的记录粘贴到当前应用。暂不开启也能复制记录，按 ⌘V 手动粘贴。</p>
+    <p>开启「辅助功能」后，Stick 可将选中的记录粘贴到当前输入框，也能帮你跳过从密码框复制的内容。暂不开启时，可按 ⌘V 手动粘贴。</p>
     {#if failure}
       <p role="alert" class="warning">{failure}</p>
     {:else if access === "pending"}

@@ -447,7 +447,14 @@ async fn copy_entry(app: AppHandle, host: State<'_, Host>, id: i64) -> Result<()
 #[tauri::command]
 async fn import_clipboard(app: AppHandle, host: State<'_, Host>) -> Result<(), String> {
     use tauri_plugin_clipboard_manager::ClipboardExt;
-    match app.clipboard().read_text() {
+    #[cfg(target_os = "macos")]
+    let revision = platform::import_revision(&app).await.map_err(message)?;
+    let text = app.clipboard().read_text();
+    #[cfg(target_os = "macos")]
+    if platform::images::revision() != revision {
+        return Err("剪贴板内容已变化，请重新导入".into());
+    }
+    match text {
         Ok(text) if !text.is_empty() => host.publish(&app, text).map_err(message),
         #[cfg(desktop)]
         _ => {
@@ -455,6 +462,10 @@ async fn import_clipboard(app: AppHandle, host: State<'_, Host>) -> Result<(), S
                 .clipboard()
                 .read_image()
                 .map_err(|_| "剪贴板中没有可导入的文本或图片")?;
+            #[cfg(target_os = "macos")]
+            if platform::images::revision() != revision {
+                return Err("剪贴板内容已变化，请重新导入".into());
+            }
             platform::save_picture(&app, &host.name, None, image, false).map_err(message)
         }
         #[cfg(mobile)]

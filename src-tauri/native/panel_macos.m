@@ -48,6 +48,25 @@ static id readAX(id element, CFStringRef name, AXError *status) {
     return CFBridgingRelease(value);
 }
 
+static BOOL isTextTarget(id element) {
+    AXError status;
+    NSNumber *enabled = readAX(element, kAXEnabledAttribute, &status);
+    if (enabled && !enabled.boolValue) return NO;
+    NSString *role = readAX(element, kAXRoleAttribute, &status);
+    // Rich editors and contenteditable views can have a generic AX role.
+    // Query writability only, without requesting the selection or value.
+    Boolean writable = false;
+    AXUIElementRef field = (__bridge AXUIElementRef)element;
+    if (AXUIElementIsAttributeSettable(field, kAXSelectedTextAttribute, &writable) == kAXErrorSuccess &&
+        writable) return YES;
+    if (![role isEqualToString:NSAccessibilityTextFieldRole] &&
+        ![role isEqualToString:NSAccessibilityTextAreaRole] &&
+        ![role isEqualToString:NSAccessibilityComboBoxRole]) return NO;
+    // Secure fields can omit the value attribute entirely.
+    status = AXUIElementIsAttributeSettable(field, kAXValueAttribute, &writable);
+    return missingAttribute(status) || (status == kAXErrorSuccess && writable);
+}
+
 // Never use an AX object from a different process as evidence for this editor.
 static id ownedAX(id element, pid_t owner, StickAXFocus *focus) {
     if (!element || CFGetTypeID((__bridge CFTypeRef)element) != AXUIElementGetTypeID()) return nil;
@@ -191,7 +210,8 @@ static void label(NSString *text, NSRect box, CGFloat size, BOOL bold, unsigned 
     NSScrollView *_scroll;
     NSTextField *_hint, *_count;
     NSMutableArray<StickChip *> *_filters;
-    NSButton *_settings, *_previous, *_next;
+    NSButton *_settings, *_previous, *_next, *_enableAccess;
+    NSScreen *_display;
     NSInteger _edge, _offset, _total;
     BOOL _copyOnly;
     NSInteger _filter;
@@ -328,6 +348,11 @@ static void stickRow(void *context, const StickCard *value) {
     }
     _count = [NSTextField labelWithString:@""];
     _hint = [NSTextField labelWithString:@""];
+    _enableAccess = [NSButton buttonWithTitle:@"开启辅助功能" target:self action:@selector(enableAccess:)];
+    _enableAccess.bordered = NO;
+    _enableAccess.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    _enableAccess.contentTintColor = rgb(0xd43c49);
+    [content addSubview:_enableAccess];
     for (NSTextField *label in @[ _count, _hint ]) {
         label.font = [NSFont systemFontOfSize:12];
         label.textColor = rgb(0x666873);
@@ -356,7 +381,8 @@ static void stickRow(void *context, const StickCard *value) {
     _scroll.hasHorizontalScroller = !side;
     _scroll.hasVerticalScroller = side;
     _scroll.frame = NSMakeRect(16, 41, width - 32, height - (side ? 135 : 96));
-    _hint.frame = NSMakeRect(18, 12, width - 92, 19);
+    _enableAccess.frame = NSMakeRect(width - 170, 9, 92, 23);
+    _hint.frame = NSMakeRect(18, 12, width - (_enableAccess.hidden ? 92 : 188), 19);
     _previous.frame = NSMakeRect(width - 73, 8, 28, 27);
     _next.frame = NSMakeRect(width - 43, 8, 28, 27);
 }
@@ -381,6 +407,10 @@ static void stickRow(void *context, const StickCard *value) {
 - (void)settings:(id)sender {
     [self dismiss];
     stick_panel_settings();
+}
+- (void)enableAccess:(id)sender {
+    [self dismiss];
+    if (!stick_open_paste_settings()) stick_panel_settings();
 }
 - (void)changeType:(NSButton *)sender {
     if ([(NSTextView *)_search.currentEditor hasMarkedText]) return;
@@ -407,7 +437,7 @@ static void stickRow(void *context, const StickCard *value) {
     StickAXFocus *focus = [StickAXFocus new];
     if (!AXIsProcessTrusted()) { focus.blocked = YES; return focus; }
     pid_t pid = _target.processIdentifier;
-    AXError systemStatus, appStatus, status;
+    AXError systemStatus, appStatus;
     __attribute__((objc_precise_lifetime)) id sysInput = readAX(_axSystem, kAXFocusedUIElementAttribute, &systemStatus);
     __attribute__((objc_precise_lifetime)) id appInput = readAX(_axApp, kAXFocusedUIElementAttribute, &appStatus);
     // The window server may still report our field editor immediately after
@@ -434,12 +464,7 @@ static void stickRow(void *context, const StickCard *value) {
         focus.input = nil;
         focus.windowOnly = !_searched;
     }
-    if (focus.input) {
-        // Verify that the element still responds. A secure text field can
-        // receive a user-selected paste without reading its contents.
-        readAX(focus.input, kAXRoleAttribute, &status);
-        if (status != kAXErrorSuccess && !missingAttribute(status)) focus.input = nil;
-    }
+    if (focus.input && !isTextTarget(focus.input)) focus.input = nil;
     return focus;
 }
 
@@ -593,11 +618,6 @@ static void stickRow(void *context, const StickCard *value) {
     if (_panel.allowsSearchFocus && ![_loadedQuery isEqualToString:_search.stringValue] && ![self reload]) return;
     if (!_ids.count) { NSBeep(); return; }
     int64_t item = _ids[_selection].longLongValue;
-    if (_copyOnly) {
-        [self dismiss];
-        if (!stick_panel_copy(item)) [self fail:@"无法复制此记录。"];
-        return;
-    }
     [self unregisterKeys];
     [_watch invalidate];
     _panel.allowsSearchFocus = NO;
@@ -605,30 +625,75 @@ static void stickRow(void *context, const StickCard *value) {
     [self finishPaste:item deadline:NSProcessInfo.processInfo.systemUptime + (_searched ? 1.25 : 0)];
 }
 
-- (void)offerCopy:(int64_t)item {
-    if (![self sameApplication]) { [self dismiss]; return; }
-    BOOL denied = stick_paste_access() != StickPasteReady;
-    [self dismiss];
-    NSAlert *alert = [NSAlert new];
-    alert.messageText = @"未能确认安全的粘贴位置";
-    alert.informativeText = denied ?
-        @"可先复制所选记录并手动粘贴。要使用自动粘贴，请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Stick。" :
-        @"可将所选记录复制到本机，然后在需要的位置按 ⌘V。";
-    [alert addButtonWithTitle:@"取消"];
-    [alert addButtonWithTitle:@"复制所选记录"];
-    if (denied) [alert addButtonWithTitle:@"打开系统设置"];
-    [alert.window setLevel:NSFloatingWindowLevel];
-    NSModalResponse response = [alert runModal];
-    if (response == NSAlertThirdButtonReturn && denied && !stick_open_paste_settings())
-        [self fail:@"请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Stick。"];
-    if (response == NSAlertSecondButtonReturn && !stick_panel_copy(item))
-        [self fail:@"复制失败，请重新选择记录再试。"];
+- (void)showPasteToast:(NSString *)message {
+    // One non-activating notice on the same screen as the shelf. A new
+    // selection replaces the previous notice and owns its own fade timer.
+    static NSPanel *current;
+    [current orderOut:nil];
+    NSScreen *screen = _display ?: NSScreen.mainScreen;
+    if (!screen) return;
+    NSRect area = screen.visibleFrame;
+    NSTextField *label = [NSTextField labelWithString:message];
+    label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    label.textColor = NSColor.whiteColor;
+    label.alignment = NSTextAlignmentCenter;
+    [label sizeToFit];
+    CGFloat width = MIN(NSWidth(area) - 16, ceil(NSWidth(label.frame)) + 32);
+    NSRect frame = NSMakeRect(round(NSMidX(area) - width / 2), NSMaxY(area) - 48, width, 34);
+    NSPanel *toast = [[NSPanel alloc] initWithContentRect:frame
+        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    current = toast;
+    toast.level = NSStatusWindowLevel;
+    toast.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+    toast.hidesOnDeactivate = NO;
+    toast.ignoresMouseEvents = YES;
+    toast.opaque = NO;
+    toast.backgroundColor = NSColor.clearColor;
+    toast.contentView.wantsLayer = YES;
+    toast.contentView.layer.backgroundColor = [NSColor colorWithWhite:0.11 alpha:0.94].CGColor;
+    toast.contentView.layer.cornerRadius = 17;
+    label.frame = NSMakeRect(16, round((34 - NSHeight(label.frame)) / 2), width - 32, NSHeight(label.frame));
+    [toast.contentView addSubview:label];
+    toast.alphaValue = 0;
+    [toast orderFrontRegardless];
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+        context.duration = 0.12;
+        [[toast animator] setAlphaValue:1];
+    } completionHandler:nil];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 840 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (current != toast) return;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+            context.duration = 0.16;
+            [[toast animator] setAlphaValue:0];
+        } completionHandler:^{
+            [toast orderOut:nil];
+            if (current == toast) current = nil;
+        }];
+    });
+}
+
+- (BOOL)sendPaste {
+    CGEventRef down = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, false);
+    BOOL send = down && up && [self decision] == StickVerified && [self sameApplication] &&
+        stick_paste_access() == StickPasteReady;
+    if (send) {
+        CGEventSetFlags(down, kCGEventFlagMaskCommand);
+        CGEventSetFlags(up, kCGEventFlagMaskCommand);
+        CGEventPostToPid(_target.processIdentifier, down);
+        CGEventPostToPid(_target.processIdentifier, up);
+    }
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    return send;
 }
 
 - (void)finishPaste:(int64_t)item deadline:(NSTimeInterval)deadline {
     if (![self sameApplication]) { [self dismiss]; return; }
-    StickFocusDecision state = [self decision];
-    if (_searched && NSProcessInfo.processInfo.systemUptime < deadline &&
+    StickFocusDecision state = _copyOnly ? StickUnknown : [self decision];
+    if (!_copyOnly && _searched && NSProcessInfo.processInfo.systemUptime < deadline &&
         state == StickUnknown && _origin.input) {
         NSUInteger generation = _generation;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
@@ -636,33 +701,19 @@ static void stickRow(void *context, const StickCard *value) {
         });
         return;
     }
-    if (state != StickVerified || stick_paste_access() != StickPasteReady) { [self offerCopy:item]; return; }
-    pid_t pid = _target.processIdentifier;
-    CGEventRef down = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, true);
-    CGEventRef up = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, false);
-    if (!down || !up) {
-        if (down) CFRelease(down);
-        if (up) CFRelease(up);
-        [self fail:@"无法创建粘贴按键事件，请重新打开快速粘贴。"];
-        return;
+    if (![self sameApplication]) { [self dismiss]; return; }
+    // Always copy once on an explicit selection. Sending ⌘V additionally
+    // requires the same editable field before and after the clipboard write.
+    BOOL copied = stick_panel_copy(item);
+    BOOL sent = copied && state == StickVerified && [self sendPaste];
+    [self dismiss];
+    if (!copied) [self showPasteToast:@"复制失败，请重新选择"];
+    else if (!sent) {
+        int access = stick_paste_access();
+        [self showPasteToast:access == StickMissingAX ? @"已复制 · ⌘V 粘贴 · 请开启辅助功能" :
+                             access == StickWaitingForEvents ? @"已复制 · ⌘V 粘贴 · 请重启 Stick" :
+                             @"已复制，按 ⌘V 粘贴"];
     }
-    CGEventSetFlags(down, kCGEventFlagMaskCommand);
-    CGEventSetFlags(up, kCGEventFlagMaskCommand);
-    BOOL valid = [self sameApplication];
-    BOOL copied = valid && stick_panel_copy(item);
-    BOOL delivered = NO;
-    if (copied && [self decision] == StickVerified && [self sameApplication] &&
-        stick_paste_access() == StickPasteReady) {
-        CGEventPostToPid(pid, down);
-        CGEventPostToPid(pid, up);
-        delivered = YES;
-    }
-    CFRelease(down);
-    CFRelease(up);
-    if (valid && !copied) [self fail:@"无法将这条记录写入剪贴板，请重新选择记录再试。"];
-    else if (copied && !delivered && [self sameApplication])
-        [self fail:@"输入位置已变化或暂时无法确认。所选记录已复制，请点选目标后按 ⌘V。"];
-    else [self dismiss];
 }
 
 - (void)startSearch:(id)sender {
@@ -671,7 +722,7 @@ static void stickRow(void *context, const StickCard *value) {
     _searched = YES;
     _panel.allowsSearchFocus = YES;
     _hint.stringValue =
-        _copyOnly ? @"↵  复制      ⌘V  手动粘贴      Esc  关闭" : @"↑ ↓  选择      ↵  粘贴      Esc  关闭";
+        _copyOnly ? @"↵  复制      ⌘V  手动粘贴" : @"↑ ↓  选择      ↵  粘贴      Esc  关闭";
     _searchButton.hidden = YES;
     _search.hidden = NO;
     [_panel makeKeyWindow];
@@ -762,7 +813,10 @@ static void stickRow(void *context, const StickCard *value) {
     AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)_axApp, 0.5);
     _origin = [self readFocus];
     if (!_panel) [self buildWindow];
-    NSRect area = [self targetScreen].visibleFrame;
+    if (!_origin.input || _origin.blocked || _origin.foreign) _copyOnly = YES;
+    _enableAccess.hidden = stick_paste_access() != StickMissingAX;
+    _display = [self targetScreen];
+    NSRect area = _display.visibleFrame;
     _edge = stick_panel_edge();
     BOOL side = _edge >= ST_LEFT;
     CGFloat width = MIN(side ? 360 : 1360, MAX(0, NSWidth(area) - 24));
@@ -777,7 +831,7 @@ static void stickRow(void *context, const StickCard *value) {
     _filter = _offset = 0;
     [self layoutShelf:width];
     _hint.stringValue =
-        _copyOnly ? @"↵  复制      ⌘V  手动粘贴      Esc  关闭"
+        _copyOnly ? @"↵  复制      ⌘V  手动粘贴"
         : side    ? @"↑ ↓  选择      ↵  粘贴      Esc  关闭"
                : @"Tab  /  ←  →   选择        ↵   复制并粘贴        ⌘ ⌫   删除        Esc   关闭";
     _search.hidden = YES;
@@ -804,7 +858,8 @@ static void stickRow(void *context, const StickCard *value) {
     if (![self sameApplication]) { [self dismiss]; return YES; }
     [_panel orderFrontRegardless];
     _watch = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
-        if (![self sameApplication] || (!self->_searched && !stickCanBrowse([self decision]))) [self dismiss];
+        if (![self sameApplication] ||
+            (!self->_copyOnly && !self->_searched && !stickCanBrowse([self decision]))) [self dismiss];
     }];
     return YES;
 }

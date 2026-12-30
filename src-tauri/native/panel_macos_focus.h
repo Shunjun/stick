@@ -24,8 +24,7 @@ static inline StickFocusDecision stickFocusDecision(StickFocus saved, StickFocus
         (saved.window && now.window && !equal(saved.window, now.window)) ||
         (saved.input && now.input && !equal(saved.input, now.input))) return StickChanged;
     if (saved.blocked || now.blocked) return StickBlocked;
-    if (!saved.foreign && saved.windowOnly && now.windowOnly && saved.window && now.window &&
-        !saved.input && !now.input) return StickVerified;
+    // A window can stay focused while the actual insertion point disappears.
     if (saved.foreign || !saved.input || !now.input || (saved.window && !now.window)) return StickUnknown;
     return StickVerified;
 }

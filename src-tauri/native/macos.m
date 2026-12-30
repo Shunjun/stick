@@ -6,53 +6,6 @@
 uint64_t stick_revision(void) {
     return NSPasteboard.generalPasteboard.changeCount;
 }
-int stick_source_icon(unsigned char *rgba) {
-    NSImage *icon = NSWorkspace.sharedWorkspace.frontmostApplication.icon;
-    if (!icon) return 0;
-    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
-                                                                    pixelsWide:32
-                                                                    pixelsHigh:32
-                                                                 bitsPerSample:8
-                                                               samplesPerPixel:4
-                                                                      hasAlpha:YES
-                                                                      isPlanar:NO
-                                                                colorSpaceName:NSDeviceRGBColorSpace
-                                                                   bytesPerRow:128
-                                                                  bitsPerPixel:32];
-    if (!rep) return 0;
-    NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
-    if (!context) return 0;
-    [NSGraphicsContext saveGraphicsState];
-    NSGraphicsContext.currentContext = context;
-    NSRect rect = NSMakeRect(0, 0, 32, 32);
-    [NSColor.whiteColor setFill];
-    NSRectFill(rect);
-    [icon drawInRect:rect];
-    [NSGraphicsContext restoreGraphicsState];
-    memcpy(rgba, rep.bitmapData, 32 * 32 * 4);
-    return 1;
-}
-int stick_watch(void) {
-    NSPasteboard *board = NSPasteboard.generalPasteboard;
-    stick_baseline(board.changeCount);
-    [NSTimer scheduledTimerWithTimeInterval:0.35 repeats:YES block:^(NSTimer *timer) {
-        NSInteger revision = board.changeCount;
-        if (!stick_changed(revision)) return;
-        NSString *text = [board stringForType:NSPasteboardTypeString];
-        if (revision != board.changeCount) return;
-        NSString *source = NSWorkspace.sharedWorkspace.frontmostApplication.localizedName;
-        if (!text.length) {
-            if ([board availableTypeFromArray:@[ NSPasteboardTypePNG, NSPasteboardTypeTIFF ]])
-                stick_observed_image(source.UTF8String, revision);
-            return;
-        }
-        if (text.length > STICK_LIMIT) { stick_clip_error(); return; }
-        NSUInteger bytes = [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-        if (bytes > STICK_LIMIT) { stick_clip_error(); return; }
-        stick_observed(text.UTF8String, bytes, source.UTF8String);
-    }];
-    return 1;
-}
 int stick_write(const char *utf8, size_t length) {
     NSString *text = [[NSString alloc] initWithBytes:utf8 length:length encoding:NSUTF8StringEncoding];
     NSPasteboard *board = NSPasteboard.generalPasteboard;

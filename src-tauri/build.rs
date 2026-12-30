@@ -14,6 +14,7 @@ fn main() {
         "macos" => {
             build
                 .file("native/macos.m")
+                .file("native/macos_watch.m")
                 .file("native/panel_macos.m")
                 .flag("-fobjc-arc")
                 .flag("-fblocks")

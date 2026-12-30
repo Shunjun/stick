@@ -491,6 +491,8 @@ test("首次未授权先说明用途，点击后打开系统设置并自动识�
   const guide = page.getByRole("dialog", { name: "开启自动粘贴" });
   await expect(guide).toBeVisible();
   await expect(guide).toContainText("辅助功能");
+  await expect(guide).toContainText("密码框");
+  await expect(guide).toContainText("⌘V");
   expect(await page.evaluate(() => window.fixture.settingsOpened)).toBe(0);
   expect(await page.evaluate(() => window.fixture.guideWindows)).toEqual([true]);
   await guide.getByRole("button", { name: "打开系统设置" }).click();

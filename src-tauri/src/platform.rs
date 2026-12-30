@@ -184,6 +184,18 @@ pub(crate) fn save_picture(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) async fn import_revision(app: &AppHandle) -> Result<u64> {
+    extern "C" {
+        fn stick_import_revision() -> i64;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(unsafe { stick_import_revision() });
+    })?;
+    u64::try_from(rx.await?).map_err(|_| anyhow!("剪贴板内容受保护或暂不可用，已跳过导入"))
+}
+
 pub async fn write_picture(app: &AppHandle, picture: stick_history::Picture) -> Result<()> {
     #[cfg(desktop)]
     {

@@ -33,7 +33,8 @@ int main(void) {
     sample = (StickFocus){ .window = &window };
     assert(stickFocusDecision(sample, sample, equal) == StickUnknown);
     sample.windowOnly = true;
-    assert(stickFocusDecision(sample, sample, equal) == StickVerified);
+    // A matching window alone is insufficient evidence of an input.
+    assert(stickFocusDecision(sample, sample, equal) == StickUnknown);
     StickFocus afterSearch = sample;
     afterSearch.windowOnly = false;
     assert(stickFocusDecision(sample, afterSearch, equal) == StickUnknown);
