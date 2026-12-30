@@ -405,7 +405,7 @@ static void stickRow(void *context, const StickCard *value) {
 
 - (StickAXFocus *)readFocus {
     StickAXFocus *focus = [StickAXFocus new];
-    if (!AXIsProcessTrusted() || IsSecureEventInputEnabled()) { focus.blocked = YES; return focus; }
+    if (!AXIsProcessTrusted()) { focus.blocked = YES; return focus; }
     pid_t pid = _target.processIdentifier;
     AXError systemStatus, appStatus, status;
     __attribute__((objc_precise_lifetime)) id sysInput = readAX(_axSystem, kAXFocusedUIElementAttribute, &systemStatus);
@@ -435,8 +435,9 @@ static void stickRow(void *context, const StickCard *value) {
         focus.windowOnly = !_searched;
     }
     if (focus.input) {
-        NSString *subrole = readAX(focus.input, kAXSubroleAttribute, &status);
-        if ([subrole isEqualToString:@"AXSecureTextField"]) focus.blocked = YES;
+        // Verify that the element still responds. A secure text field can
+        // receive a user-selected paste without reading its contents.
+        readAX(focus.input, kAXRoleAttribute, &status);
         if (status != kAXErrorSuccess && !missingAttribute(status)) focus.input = nil;
     }
     return focus;
@@ -635,7 +636,7 @@ static void stickRow(void *context, const StickCard *value) {
         });
         return;
     }
-    if (state != StickVerified || !CGPreflightPostEventAccess()) { [self offerCopy:item]; return; }
+    if (state != StickVerified || stick_paste_access() != StickPasteReady) { [self offerCopy:item]; return; }
     pid_t pid = _target.processIdentifier;
     CGEventRef down = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, true);
     CGEventRef up = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, false);
@@ -647,11 +648,11 @@ static void stickRow(void *context, const StickCard *value) {
     }
     CGEventSetFlags(down, kCGEventFlagMaskCommand);
     CGEventSetFlags(up, kCGEventFlagMaskCommand);
-    BOOL valid = [self sameApplication] && !IsSecureEventInputEnabled();
+    BOOL valid = [self sameApplication];
     BOOL copied = valid && stick_panel_copy(item);
     BOOL delivered = NO;
     if (copied && [self decision] == StickVerified && [self sameApplication] &&
-        stick_paste_access() == StickPasteReady && !IsSecureEventInputEnabled()) {
+        stick_paste_access() == StickPasteReady) {
         CGEventPostToPid(pid, down);
         CGEventPostToPid(pid, up);
         delivered = YES;
