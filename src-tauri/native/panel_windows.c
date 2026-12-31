@@ -10,6 +10,7 @@
 
 enum { CLOSED, BROWSE, SEARCH };
 enum { WATCH = 1, FILTER };
+enum { OUTSIDE_CLICK = WM_APP + 1 };
 enum { PREVIOUS = 100, NEXT, UP, DOWN, CONFIRM, CANCEL, FIND, ADVANCE, REMOVE_CARD, PAGE_UP, PAGE_DOWN };
 static const UINT keys[] = {VK_LEFT, VK_RIGHT, VK_UP,   VK_DOWN,  VK_RETURN, VK_ESCAPE,
                             'F',     VK_TAB,   VK_BACK, VK_PRIOR, VK_NEXT};
@@ -19,6 +20,8 @@ static DWORD thread_id;
 static WCHAR property[64];
 static WNDPROC edit_proc;
 static HWINEVENTHOOK foreground_hook, focus_hook;
+static HHOOK click_hook;
+static int dragging, grab_offset;
 static HFONT font, label_font, bold_font;
 static int filter, total, offset, edge;
 static int side(void) {
@@ -67,6 +70,10 @@ static void unregister_keys(void) {
 
 static void dismiss(void) {
     mode = CLOSED;
+    if (click_hook) UnhookWindowsHookEx(click_hook);
+    click_hook = NULL;
+    if (GetCapture() == panel) ReleaseCapture();
+    dragging = 0;
     access_denied = 0;
     pending = composing = filter_dirty = ime_enter = 0;
     unregister_keys();
@@ -83,6 +90,24 @@ static void dismiss(void) {
     target = input = NULL;
     clear_cards();
     filter = offset = 0;
+}
+
+// Browsing intentionally leaves the editor focused. A click in the same
+// field can therefore escape both foreground and focus change notifications.
+static LRESULT CALLBACK outside_click(int code, WPARAM msg, LPARAM data) {
+    if (code == HC_ACTION && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ||
+                              msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN)) {
+        RECT bounds;
+        if (GetWindowRect(panel, &bounds) && !PtInRect(&bounds, ((MSLLHOOKSTRUCT *)data)->pt))
+            PostMessageW(panel, OUTSIDE_CLICK, (WPARAM)click_hook, 0);
+    }
+    return CallNextHookEx(NULL, code, msg, data);
+}
+
+static void show_panel(void) {
+    ShowWindow(panel, SW_SHOWNOACTIVATE);
+    // If the hook is unavailable, normal focus-based dismissal still works.
+    click_hook = SetWindowsHookExW(WH_MOUSE_LL, outside_click, GetModuleHandleW(NULL), 0);
 }
 
 static int fail(const WCHAR *message) {
@@ -331,6 +356,34 @@ static RECT card_rect(int index) {
     r.bottom -= px(45);
     return r;
 }
+
+// Three logical pixels in the existing margin, with a larger drag target.
+static int scroll_thumb(RECT *thumb) {
+    if (columns <= 0 || count <= columns) return 0;
+    RECT start = card_rect(0), end = card_rect(columns - 1);
+    int track = side() ? end.bottom - start.top : end.right - start.left;
+    int length = max(px(28), MulDiv(track, columns, count));
+    int travel = track - length;
+    if (travel <= 0) return 0;
+    int pos = MulDiv(travel, first, count - columns);
+    thumb->left = side() ? end.right + px(6) : start.left + pos;
+    thumb->top = side() ? start.top + pos : end.bottom + px(3);
+    thumb->right = thumb->left + (side() ? px(3) : length);
+    thumb->bottom = thumb->top + (side() ? length : px(3));
+    return travel;
+}
+
+static void drag_thumb(POINT p) {
+    RECT thumb;
+    int travel = scroll_thumb(&thumb);
+    if (travel <= 0) return;
+    RECT start = card_rect(0);
+    int pos = (side() ? p.y - start.top : p.x - start.left) - grab_offset;
+    first = MulDiv(max(0, min(travel, pos)), count - columns, travel);
+    active = min(first + columns - 1, max(first, active));
+    InvalidateRect(panel, NULL, FALSE);
+}
+
 static RECT tool(int index) {
     RECT r;
     GetClientRect(panel, &r);
@@ -531,6 +584,11 @@ static void paint(void) {
              DT_CENTER);
     for (int i = 0; i < columns && first + i < count; i++)
         paint_card(dc, &cards[first + i], card_rect(i), first + i == active);
+    RECT thumb;
+    if (scroll_thumb(&thumb)) {
+        COLORREF color = RGB(188, 190, 198);
+        rounded(dc, thumb, 2, color, color, 1);
+    }
     RECT keysBox = {px(18), r.bottom - px(39), r.right - px(12), r.bottom - px(4)};
     if (access_denied) {
         line(dc, keysBox, L"目标窗口权限受限 · 回车复制，返回后按 Ctrl+V", label_font, muted, DT_LEFT);
@@ -577,6 +635,23 @@ static int position(void) {
 
 static LRESULT CALLBACK panel_handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
+        case OUTSIDE_CLICK:
+            if (click_hook && (WPARAM)click_hook == w) dismiss();
+            return 0;
+        case WM_MOUSEMOVE:
+            if (dragging && (w & MK_LBUTTON)) {
+                POINT p = { (short)LOWORD(l), (short)HIWORD(l) };
+                drag_thumb(p);
+            }
+            return 0;
+        case WM_LBUTTONUP:
+        case WM_CANCELMODE:
+            if (dragging && GetCapture() == panel) ReleaseCapture();
+            dragging = 0;
+            break;
+        case WM_CAPTURECHANGED:
+            dragging = 0;
+            break;
         case WM_MOUSEACTIVATE:
             if (mode == BROWSE) return MA_NOACTIVATE;
             break;
@@ -584,6 +659,17 @@ static LRESULT CALLBACK panel_handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
         case WM_LBUTTONDBLCLK: {
             if (!mode || pending || composing) return 0;
             POINT point = { (short)LOWORD(l), (short)HIWORD(l) };
+            RECT thumb;
+            if (scroll_thumb(&thumb)) {
+                RECT hit = thumb;
+                InflateRect(&hit, side() ? px(4) : 0, side() ? 0 : px(3));
+                if (PtInRect(&hit, point)) {
+                    grab_offset = side() ? point.y - thumb.top : point.x - thumb.left;
+                    SetCapture(panel);
+                    dragging = 1;
+                    return 0;
+                }
+            }
             for (int t = -1; t <= ST_TYPES; ++t) {
                 RECT box = tool(t);
                 if (!PtInRect(&box, point)) continue;
@@ -738,7 +824,7 @@ int stick_panel_toggle(void) {
         refresh();
         if (!mode || !position() || !SetTimer(panel, WATCH, 35, NULL)) return fail(L"无法打开历史浮层。");
         layout();
-        ShowWindow(panel, SW_SHOWNOACTIVATE);
+        show_panel();
         start_search();
         return mode != CLOSED;
     }
@@ -768,6 +854,6 @@ int stick_panel_toggle(void) {
     if (!position()) return fail(L"无法定位面板。请检查显示器设置后重试。");
     layout();
     if (!valid_target()) { dismiss(); return 1; }
-    ShowWindow(panel, SW_SHOWNOACTIVATE);
+    show_panel();
     return 1;
 }

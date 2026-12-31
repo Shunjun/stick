@@ -36,6 +36,8 @@ Linux 应用内浮层可用方向键移动选择，回车或双击卡片复制�
 
 在 Windows 或 macOS 的编辑器中按 Ctrl+Shift+V 或 ⌘⇧V，也可在托盘菜单选择“快速粘贴”。面板出现在编辑器所在屏幕的工作区边缘。浏览时焦点留在原编辑器，粘贴前会核验原输入目标，切换应用会取消操作。快速粘贴只写本机剪贴板，不会新增历史或重新发送。
 
+记录超出可见区域时，卡片旁会出现一条可拖动的细滚动条，不占用卡片空间。点击浮层外部即可关闭，点击原输入框也有效。
+
 | 操作 | Windows | macOS |
 | --- | --- | --- |
 | 选择卡片 | Tab 或方向键 | Tab 或方向键 |
@@ -169,6 +171,10 @@ clang -fobjc-arc -fblocks src-tauri/native/tests/macos_watch.m \
   -framework Carbon -framework AppKit -framework ApplicationServices \
   -o /tmp/stick-macos-watch
 /tmp/stick-macos-watch
+clang -fobjc-arc -fblocks src-tauri/native/tests/macos_shelf.m \
+  -framework Carbon -framework AppKit -framework ApplicationServices -framework QuartzCore \
+  -o /tmp/stick-macos-shelf
+/tmp/stick-macos-shelf
 ```
 
 GTK 原生监听可在隔离的 Xvfb 显示器上运行。预期输出为两次外部文本通知和一次外部图片通知，启动和自身写入均产生零次采集。

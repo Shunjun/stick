@@ -5,6 +5,7 @@
 
   import Icon from "./Icon.svelte";
   import Preferences from "./Preferences.svelte";
+  import ShelfList from "./ShelfList.svelte";
   import { categories, defaults, type Category, type Preferences as Prefs } from "./preferences";
   const sections = Object.keys(categories) as Category[];
   const types = { all: "全部", text: "文本", link: "链接", image: "图片", color: "颜色" };
@@ -74,6 +75,7 @@
   let section = $state<Category>("settings");
   let shelf: HTMLDialogElement;
   let shelfOpen = $state(false);
+  let edge = $derived(deviceState?.settings?.edge ?? "bottom");
   let native = $derived(["windows", "macos"].includes(deviceState?.platform ?? ""));
   let latestDelivery = $state<Delivery>();
   async function openShelf() {
@@ -94,6 +96,13 @@
     loading = false;
     input = query = "";
     deletedDuringPage.clear();
+  }
+  function dismissOutside(event: PointerEvent) {
+    // A modal dialog receives its own backdrop's events, including touches.
+    if (event.target !== shelf) return;
+    const { left, right, top, bottom } = shelf.getBoundingClientRect();
+    if (event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom)
+      shelf.close();
   }
   let kind = $state<Filter>("all");
   let total = $state(0);
@@ -405,7 +414,7 @@
   }
 </script>
 
-<svelte:window onkeydown={keydown} />
+<svelte:window onkeydown={keydown} onblur={() => { if (!mobile && shelf?.open) shelf.close(); }} />
 
 {#snippet status()}
   {#if error && !dialogOpen}<div class="alert" role="alert">
@@ -524,7 +533,8 @@
 </div>
 <dialog
   bind:this={shelf}
-  class="shelf {deviceState?.settings?.edge ?? 'bottom'}"
+  class="shelf {edge}"
+  onpointerdown={dismissOutside}
   onclose={resetShelf}
   aria-label="快速粘贴"
 >
@@ -565,7 +575,7 @@
       </button>
     </div>
     {#if rows.length}
-      <ul class="entries" bind:this={grid}>
+      <ShelfList bind:list={grid} vertical={edge === "left" || edge === "right"} count={rows.length}>
         {#each rows as e (e.id)}
           <li class:selected={selected?.id === e.id} class={e.kind}>
             <button
@@ -639,7 +649,7 @@
             </div>
           </li>
         {/each}
-      </ul>
+      </ShelfList>
     {:else}
       <div class="empty">
         <div class="empty-icon"><Icon name={kind === "all" ? "clipboard" : kind} size={30} /></div>

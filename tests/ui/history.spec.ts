@@ -373,6 +373,73 @@ test("设置可修改历史保留时间、条数和图片保留时间，缩减�
   await expect(page.getByRole("dialog")).not.toBeVisible();
 });
 
+for (const [edge, name] of Object.entries({ bottom: "底部", top: "顶部", left: "左侧", right: "右侧" })) {
+  test(`${name}历史浮层溢出时不移动卡片，拖动细条后可点外部关闭`, async ({ page }) => {
+    const side = edge === "left" || edge === "right";
+    await page.setViewportSize({ width: 860, height: 600 });
+    if (edge !== "bottom") {
+      await page.getByRole("radio", { name }).check();
+      await expect.poll(() => page.evaluate(() => window.fixture.saved?.edge)).toBe(edge);
+    }
+    await openShelf(page);
+    const shelf = page.getByRole("dialog", { name: "快速粘贴" });
+    const thumb = shelf.locator(".scroll-thumb");
+    const first = shelf.locator(".entries li").first();
+    await page.evaluate((one) => window.fixture.resolvePage!([one]), entry(1, "one"));
+    await expect(first).toBeVisible();
+    const before = await first.boundingBox();
+    const panel = await shelf.boundingBox();
+    if (side) expect(panel!.width).toBe(360);
+    const scrollPosition = () => shelf.locator(".entries").evaluate((e) => e.scrollLeft + e.scrollTop);
+    await expect(thumb).not.toBeVisible();
+    await page.evaluate((items) => {
+      for (const e of items) window.fixture.emit("stick-entry", e);
+    }, Array.from({ length: 14 }, (_, i) => entry(i + 2, String(i))));
+    await expect(shelf.locator(".entries li")).toHaveCount(15);
+    expect(await first.boundingBox()).toEqual(before);
+    expect(await shelf.boundingBox()).toEqual(panel);
+    await expect(thumb).toBeVisible();
+    const bar = (await thumb.boundingBox())!;
+    expect(side ? bar.width : bar.height).toBe(3);
+    await page.mouse.move(bar.x + bar.width / 2, bar.y + bar.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(bar.x + (side ? 1 : 240), bar.y + (side ? 180 : 1));
+    await page.mouse.up();
+    await expect.poll(scrollPosition).toBeGreaterThan(0);
+    const dragged = await scrollPosition();
+    await page.mouse.move(before!.x + 40, before!.y + 40);
+    await page.mouse.wheel(0, -50);
+    await expect.poll(scrollPosition).toBeLessThan(dragged);
+    await shelf.getByRole("searchbox").click();
+    await page.mouse.click(panel!.x + 5, panel!.y + 40);
+    await expect(shelf).toBeVisible();
+    await page.mouse.click(edge === "left" ? 820 : 30, edge === "top" ? 570 : 30);
+    await expect(shelf).not.toBeVisible();
+    expect(await page.evaluate(() => window.fixture.copied)).toEqual([]);
+  });
+}
+
+test.describe("触屏历史浮层", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 730 } });
+  test("输入时保留浮层，轻触背景关闭", async ({ page }) => {
+    await expect(page.getByRole("button", { name: "快速粘贴", exact: true })).toBeEnabled();
+    await page.evaluate(() => window.fixture.emit("stick-state", { platform: "android", peers: [] }));
+    await openShelf(page);
+    const shelf = page.locator("dialog.shelf");
+    await shelf.getByRole("searchbox").tap();
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await expect(shelf).toBeVisible();
+    await page.touchscreen.tap(100, 30);
+    await expect(shelf).not.toBeVisible();
+  });
+});
+
+test("桌面端切出窗口时关闭历史浮层", async ({ page }) => {
+  await openShelf(page);
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await expect(page.locator("dialog.shelf")).not.toBeVisible();
+});
+
 test("主窗口没有历史，浮层按选择的边缘打开", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "通用" })).toBeVisible({ timeout: 2500 });
   await expect(page.getByRole("searchbox")).toHaveCount(0);

@@ -530,8 +530,9 @@ textarea {
   flex: 1;
   padding-inline: 4px;
 }
-.shelf:is(.left, .right) .entries {
-  grid-template-columns: 1fr;
+.shelf:is(.left, .right)[open] {
+  display: flex;
+  flex-direction: column;
 }
 .shelf:is(.bottom, .top) .entries {
   grid-auto-flow: column;

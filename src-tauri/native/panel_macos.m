@@ -201,13 +201,81 @@ static void label(NSString *text, NSRect box, CGFloat size, BOOL bold, unsigned 
 }
 @end
 
+// Keep the thumb in the existing margin, outside the clip view. AppKit's
+// legacy scrollers would otherwise shrink the viewport when tiles overflow.
+@interface StickScrollBar : NSView
+@property (weak) NSScrollView *scroll;
+@property BOOL vertical;
+@property CGFloat grabOffset;
+@end
+
+@implementation StickScrollBar
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (CGFloat)length:(NSRect)r { return _vertical ? NSHeight(r) : NSWidth(r); }
+- (CGFloat)origin:(NSRect)r { return _vertical ? NSMinY(r) : NSMinX(r); }
+- (CGFloat)range {
+    return [self length:_scroll.documentView.frame] - [self length:_scroll.contentView.bounds];
+}
+- (NSRect)thumb {
+    NSRect clip = _scroll.contentView.bounds;
+    CGFloat range = self.range, track = [self length:self.bounds];
+    if (range <= 0 || track <= 0) return NSZeroRect;
+    CGFloat size = MIN(track, MAX(28, round(track * [self length:clip] / [self length:_scroll.documentView.frame])));
+    CGFloat start = round((track - size) * MIN(1, MAX(0, [self origin:clip] / range)));
+    return _vertical ? NSMakeRect(4, start, 3, size) : NSMakeRect(start, 3, size, 3);
+}
+- (void)drawRect:(NSRect)dirty {
+    [rgb(0xbcbec6) setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:self.thumb xRadius:1.5 yRadius:1.5] fill];
+}
+- (void)moveTo:(CGFloat)offset {
+    CGFloat value = MAX(0, MIN(self.range, offset));
+    [_scroll.documentView scrollPoint:_vertical ? NSMakePoint(0, value) : NSMakePoint(value, 0)];
+}
+- (CGFloat)position:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    return _vertical ? p.y : p.x;
+}
+- (void)mouseDown:(NSEvent *)event {
+    NSRect thumb = self.thumb;
+    _grabOffset = [self position:event] - [self origin:thumb];
+    if (_grabOffset < 0 || _grabOffset > [self length:thumb]) {
+        _grabOffset = [self length:thumb] / 2;
+        [self mouseDragged:event];
+    }
+}
+- (void)mouseDragged:(NSEvent *)event {
+    CGFloat travel = [self length:self.bounds] - [self length:self.thumb];
+    if (travel > 0) [self moveTo:([self position:event] - _grabOffset) * self.range / travel];
+}
+- (void)scrollWheel:(NSEvent *)event {
+    CGFloat dx = event.scrollingDeltaX, dy = event.scrollingDeltaY;
+    // The document is unflipped. A regular vertical wheel also navigates a row.
+    CGFloat delta = _vertical ? dy : -(fabs(dx) > fabs(dy) ? dx : dy);
+    [self moveTo:[self origin:_scroll.contentView.bounds] + delta * (event.hasPreciseScrollingDeltas ? 1 : 32)];
+}
+@end
+
+@interface StickShelfScroll : NSScrollView
+@property (strong) StickScrollBar *bar;
+@end
+@implementation StickShelfScroll
+- (void)reflectScrolledClipView:(NSClipView *)clip {
+    [super reflectScrolledClipView:clip];
+    _bar.hidden = _bar.range <= 0;
+    _bar.needsDisplay = YES;
+}
+- (void)scrollWheel:(NSEvent *)event { [_bar scrollWheel:event]; }
+@end
+
 // A nonactivating panel can temporarily borrow keyboard focus for its field
 // editor. Ordering it out returns keyboard focus through the window server.
 @interface StickShelf : NSObject <NSSearchFieldDelegate, NSWindowDelegate> {
     StickShelfWindow *_panel;
     NSButton *_searchButton;
     NSSearchField *_search;
-    NSScrollView *_scroll;
+    StickShelfScroll *_scroll;
+    id _localClick, _globalClick;
     NSTextField *_hint, *_count;
     NSMutableArray<StickChip *> *_filters;
     NSButton *_settings, *_previous, *_next, *_enableAccess;
@@ -359,12 +427,12 @@ static void stickRow(void *context, const StickCard *value) {
         [content addSubview:label];
     }
     _count.alignment = NSTextAlignmentRight;
-    _scroll = [[NSScrollView alloc] init];
+    _scroll = [StickShelfScroll new];
     _scroll.drawsBackground = NO;
-    _scroll.hasHorizontalScroller = YES;
-    _scroll.scrollerStyle = NSScrollerStyleOverlay;
-    _scroll.autohidesScrollers = YES;
+    _scroll.bar = [StickScrollBar new];
+    _scroll.bar.scroll = _scroll;
     [content addSubview:_scroll];
+    [content addSubview:_scroll.bar];
 }
 - (void)layoutShelf:(CGFloat)width {
     BOOL side = _edge >= ST_LEFT;
@@ -378,9 +446,10 @@ static void stickRow(void *context, const StickCard *value) {
             NSMakeRect((side ? 16 : 26 + field) + chip.tag * step, height - (side ? 84 : 45), step - 5, 30);
     _settings.frame = NSMakeRect(width - 46, height - 45, 32, 30);
     _count.frame = NSMakeRect(width - 141, height - 41, 90, 20);
-    _scroll.hasHorizontalScroller = !side;
-    _scroll.hasVerticalScroller = side;
     _scroll.frame = NSMakeRect(16, 41, width - 32, height - (side ? 135 : 96));
+    _scroll.bar.vertical = side;
+    _scroll.bar.frame = side ? NSMakeRect(width - 14, 41, 11, NSHeight(_scroll.frame))
+                             : NSMakeRect(16, 35, width - 32, 9);
     _enableAccess.frame = NSMakeRect(width - 170, 9, 92, 23);
     _hint.frame = NSMakeRect(18, 12, width - (_enableAccess.hidden ? 92 : 188), 19);
     _previous.frame = NSMakeRect(width - 73, 8, 28, 27);
@@ -507,7 +576,30 @@ static void stickRow(void *context, const StickCard *value) {
     _handler = NULL;
 }
 
+- (void)handleClickInWindow:(NSWindow *)window type:(NSEventType)type {
+    if (window == _panel || window.parentWindow == _panel) return;
+    // The menu bar icon already toggles on mouse-up.
+    if (type == NSEventTypeLeftMouseDown && window.level == NSStatusWindowLevel) return;
+    [self dismiss];
+}
+
+- (void)watchOutsideClicks {
+    NSEventMask down = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
+    _localClick = [NSEvent addLocalMonitorForEventsMatchingMask:down handler:^NSEvent *(NSEvent *event) {
+        [self handleClickInWindow:event.window type:event.type];
+        return event;
+    }];
+    // Browsing leaves the editor active, so a click in that very same editor
+    // may produce neither a window deactivation nor an accessibility change.
+    _globalClick = [NSEvent addGlobalMonitorForEventsMatchingMask:down handler:^(NSEvent *event) {
+        [self handleClickInWindow:nil type:event.type];
+    }];
+}
+
 - (void)dismiss {
+    if (_localClick) [NSEvent removeMonitor:_localClick];
+    if (_globalClick) [NSEvent removeMonitor:_globalClick];
+    _localClick = _globalClick = nil;
     [_watch invalidate];
     [_debounce invalidate];
     _watch = _debounce = nil;
@@ -543,7 +635,14 @@ static void stickRow(void *context, const StickCard *value) {
     if (!_cards.count) return;
     _selection = MAX(0, MIN(index, (NSInteger)_cards.count - 1));
     for (NSButton *button in _cards) button.state = button.tag == _selection ? NSControlStateValueOn : NSControlStateValueOff;
-    [_cards[_selection] scrollRectToVisible:_cards[_selection].bounds];
+    // Include the outer padding at either end. Scrolling just the first
+    // tile into view would lose its three-point inset on a tall document.
+    if (_selection == 0 || _selection == (NSInteger)_cards.count - 1) {
+        BOOL atMax = (_selection == 0) == _scroll.bar.vertical;
+        [_scroll.bar moveTo:atMax ? _scroll.bar.range : 0];
+    } else {
+        [_cards[_selection] scrollRectToVisible:_cards[_selection].bounds];
+    }
     _count.stringValue =
         [NSString stringWithFormat:@"%ld / %ld", (long)(_offset + _selection + 1), (long)_total];
 }
@@ -601,6 +700,7 @@ static void stickRow(void *context, const StickCard *value) {
         [strip addSubview:empty];
     }
     _scroll.documentView = strip;
+    [_scroll reflectScrolledClipView:_scroll.contentView];
     [self selectIndex:0];
     return YES;
 }
@@ -857,6 +957,7 @@ static void stickRow(void *context, const StickCard *value) {
         name:NSWorkspaceDidActivateApplicationNotification object:nil];
     if (![self sameApplication]) { [self dismiss]; return YES; }
     [_panel orderFrontRegardless];
+    [self watchOutsideClicks];
     _watch = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
         if (![self sameApplication] ||
             (!self->_copyOnly && !self->_searched && !stickCanBrowse([self decision]))) [self dismiss];

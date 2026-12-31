@@ -8,7 +8,7 @@
 #include "../panel.h"
 
 static char last_query[1025];
-static int copies, deleted, last_kind, edge, last_offset, settings_opened;
+static int copies, deleted, last_kind, edge, last_offset, settings_opened, field_clicks;
 int stick_panel_edge(void) {
     return edge;
 }
@@ -32,10 +32,10 @@ int stick_panel_query(const char *query, size_t len, int kind, int offset, void 
     last_offset = offset;
     *total = edge ? 23 : 2;
     StickCard card = {1, ST_TEXT, "first", "Stick", "", "now", NULL, 0, 0, NULL};
-    row(ctx, &card);
-    card.id = 2;
-    card.text = "second";
-    row(ctx, &card);
+    for (int i = 0; i < min(*total - offset, 20); ++i) {
+        card.id = offset + i + 1;
+        row(ctx, &card);
+    }
     return 1;
 }
 int stick_panel_delete(int64_t id) {
@@ -61,6 +61,7 @@ static void pump(DWORD ms) {
     do {
         MSG msg;
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.hwnd == editor_field && msg.message == WM_LBUTTONDOWN) field_clicks++;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -81,6 +82,18 @@ static void key(WORD key, int ctrl) {
     pump(150);
 }
 
+static void click(HWND window, LONG x, LONG y) {
+    POINT p = {x, y};
+    assert(ClientToScreen(window, &p) && WindowFromPoint(p) == window);
+    assert(SetCursorPos(p.x, p.y));
+    INPUT events[2] = {0};
+    events[0].type = events[1].type = INPUT_MOUSE;
+    events[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    events[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    assert(SendInput(2, events, sizeof(INPUT)) == 2);
+    pump(120);
+}
+
 int main(void) {
     HINSTANCE module = GetModuleHandleW(NULL);
     HWND editor = CreateWindowExW(0, L"STATIC", L"Stick panel test", WS_OVERLAPPEDWINDOW,
@@ -97,6 +110,12 @@ int main(void) {
     assert(stick_panel_toggle());
     HWND popup = FindWindowW(L"StickQuickPastePanel", NULL);
     assert(IsWindowVisible(popup) && GetForegroundWindow() == editor && GetFocus() == field);
+    // Keep focus on the very same control. A focus hook alone misses this.
+    click(popup, 32, 90);
+    assert(IsWindowVisible(popup) && GetFocus() == field);
+    click(field, 12, 10);
+    assert(!IsWindowVisible(popup) && GetFocus() == field && field_clicks == 1 && !copies);
+    assert(stick_panel_toggle());
     key(VK_TAB, 0);
     key(VK_BACK, 1);
     assert(deleted == 1 && GetFocus() == field);
@@ -136,6 +155,20 @@ int main(void) {
             assert(bounds.left - work.left < 50 && bounds.right - bounds.left < bounds.bottom - bounds.top);
         if (edge == 3)
             assert(work.right - bounds.right < 50 && bounds.right - bounds.left < bounds.bottom - bounds.top);
+        // The small thumb moves within the existing margin, even while
+        // the panel is not active. Dragging past its end must clamp.
+        RECT client;
+        GetClientRect(popup, &client);
+        int x = edge == 1 ? MulDiv(23, scale, 96) : client.right - MulDiv(9, scale, 96);
+        int y = edge == 1 ? client.bottom - MulDiv(41, scale, 96) : MulDiv(104, scale, 96);
+        SendMessageW(popup, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+        assert(GetCapture() == popup);
+        SendMessageW(popup, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(client.right, client.bottom));
+        SendMessageW(popup, WM_LBUTTONUP, 0, MAKELPARAM(client.right, client.bottom));
+        assert(!GetCapture() && IsWindowVisible(popup));
+        RECT after;
+        GetWindowRect(popup, &after);
+        assert(EqualRect(&bounds, &after));
         key(VK_NEXT, 0);
         assert(last_offset == 20);
         key(VK_PRIOR, 0);
