@@ -38,6 +38,11 @@ pub fn install(app: &AppHandle) -> Result<()> {
             "quit" => app.exit(0),
             _ => (),
         });
+    // AppKit tints the glyph using its alpha channel. A full app icon would
+    // appear as a solid tile in the menu bar.
+    #[cfg(target_os = "macos")]
+    let tray = tray.icon_templated(tauri::include_image!("icons/macos/StickTemplate.png"));
+    #[cfg(target_os = "windows")]
     let tray = if let Some(icon) = app.default_window_icon() {
         tray.icon(icon.clone())
     } else {
