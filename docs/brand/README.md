@@ -1,8 +1,12 @@
 # Stick 图标
 
-![圆弧折角设计稿与浅色、深色菜单栏模拟效果](menu-preview-rounded.png)
+![Stick 应用图标与浅色、深色菜单栏模拟效果](menu-preview-rounded.png)
 
-[彩色设计稿](stick-rounded.png)用一张折成 S 的便签呼应 Stick，底色取自历史浮层。左上和右下的折角沿圆弧卷回，折痕下方的阴影向中间逐渐淡出。可对照[初稿](stick.png)和[初版菜单栏预览](menu-preview.png)查看变化。
+[应用图标](stick-rounded.png)用一张折成 S 的便签呼应 Stick，底色取自历史浮层。左上和右下的折角沿圆弧卷回，折痕下方的阴影向中间逐渐淡出。可对照[初稿](stick.png)和[初版菜单栏预览](menu-preview.png)查看变化。
+
+在仓库根目录运行 `npm run icons`，从 `stick-rounded.png` 重新生成桌面、Android 和 iOS 图标。桌面保留透明边距，iOS 和 Android 自适应图标由系统裁切外形。换用不同尺寸或底色的原图时，请同步调整 [导出脚本](../../scripts/icons.mjs) 的裁切范围与边缘颜色。
+
+## macOS 菜单栏
 
 macOS 菜单栏单独使用[单色矢量图](../../src-tauri/icons/macos/StickTemplate.svg)。两端完全不透明，中间斜带的不透明度为 78%，用明暗区分折面。透明画布按 22 × 22 点设计，导出 44 × 44 像素的黑色图形。应用在编译时嵌入 [PNG](../../src-tauri/icons/macos/StickTemplate.png)，由 AppKit 按菜单栏背景着色。
 
