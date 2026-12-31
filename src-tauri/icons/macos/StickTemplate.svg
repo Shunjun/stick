@@ -1,3 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 22 22">
-  <path fill="#000" d="M3.5 7a4 4 0 0 1 4-4h9a2 2 0 0 1 0 4h-8l9.32 5.97a1.5 1.5 0 0 1 .68 1.26V15a4 4 0 0 1-4 4h-9a2 2 0 0 1 0-4h8L4.18 9.03a1.5 1.5 0 0 1-.68-1.26Z"/>
+  <defs>
+    <clipPath id="paper">
+      <path d="M7.5 3H16.25a2.25 2.25 0 0 1 0 4.5H10.4
+        C10.02 7.5 9.91 7.98 10.23 8.18L16.25 11.83
+        C17.6 12.65 18.35 13.7 18.35 15.15C18.35 17.28 16.63 19 14.5 19
+        H5.75a2.25 2.25 0 0 1 0-4.5H11.6
+        C11.98 14.5 12.09 14.02 11.77 13.82L5.75 10.17
+        C4.4 9.35 3.65 8.3 3.65 6.85C3.65 4.72 5.37 3 7.5 3Z"/>
+    </clipPath>
+  </defs>
+  <!-- AppKit supplies the ink color. Use only alpha to distinguish the fold. -->
+  <g fill="#000" clip-path="url(#paper)">
+    <rect width="22" height="22" opacity=".78"/>
+    <path id="tab" d="M2 2H20V7.5H6C4.4 7.5 3.77 8.4 4.5 9.35H2Z"/>
+    <use href="#tab" transform="rotate(180 11 11)"/>
+  </g>
 </svg>
